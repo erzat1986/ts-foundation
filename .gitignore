@@ -1,0 +1,27 @@
+# 内部研究与公司参考源码不进入未来公开仓库
+/内部资料/
+/task_plan.md
+/findings.md
+/progress.md
+/AGENTS.md
+# 本地 Agent 上下文、规划、研究及缓存
+/CLAUDE.md
+/.planning/
+/.claude/
+/.agents/
+/.gitnexus/
+/.gitnexusrc
+/.env
+/.env.*
+!/.env.example
+*.pem
+*.key
+
+node_modules/
+**/dist/
+*.tsbuildinfo
+coverage/
+.artifacts/
+playwright-report/
+test-results/
+*.tgz

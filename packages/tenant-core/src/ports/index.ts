@@ -1,0 +1,43 @@
+import type { Tenant } from '../model/tenant.js';
+import type { BusinessScope, PermitKind, TenantContext, VerifiedIdentity } from '../model/identity.js';
+import type { JsonValue } from '../model/config.js';
+
+export interface Clock { now(): string; }
+export interface IdentityAdapter { verify(credential: unknown): Promise<VerifiedIdentity>; }
+export interface TenantRepository {
+  get(id: string): Promise<Tenant | null>;
+  insert(tenant: Tenant): Promise<void>;
+  updateVersioned(tenant: Tenant, expectedVersion: number): Promise<void>;
+  lockTree(): Promise<void>;
+  listAncestors(id: string): Promise<readonly Tenant[]>;
+}
+export interface AuditEntry {
+  readonly eventId: string;
+  readonly aggregateId: string;
+  readonly aggregateVersion: number;
+  readonly actorId: string;
+  readonly action: string;
+  readonly requestId: string;
+  readonly occurredAt: string;
+}
+export interface OutboxEntry {
+  readonly eventId: string;
+  readonly aggregateId: string;
+  readonly aggregateVersion: number;
+  readonly type: string;
+  readonly payload: JsonValue;
+  readonly occurredAt: string;
+}
+export interface TransactionScope {
+  readonly tenants: TenantRepository;
+  appendAudit(entry: AuditEntry): Promise<void>;
+  appendOutbox(entry: OutboxEntry): Promise<void>;
+}
+export interface UnitOfWork {
+  transaction<T>(work: (scope: TransactionScope) => Promise<T>): Promise<T>;
+}
+export interface AuthorizationPort {
+  checkManagement(actor: TenantContext, targetTenantId: string, action: string): Promise<void>;
+  checkBusiness(actor: TenantContext, scope: BusinessScope): Promise<void>;
+  runAuthorizedEffect<T>(actor: TenantContext, scope: BusinessScope, kind: PermitKind, effect: () => Promise<T>): Promise<T>;
+}
