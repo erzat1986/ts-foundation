@@ -23,3 +23,7 @@ test('issuer cannot expand target, action, descendants, expiry or self-grant', (
   assert.doesNotThrow(() => assertGrantAuthority('issuer', grant, authority, now));
   for (const patch of [{ targetTenantId: 'B' }, { actions: ['write'] }, { includeDescendants: true }, { expiresAt: '2026-01-03T00:00:00Z' }, { subjectId: 'issuer' }, { actions: ['*'] }]) assert.throws(() => assertGrantAuthority('issuer', { ...grant, ...patch }, authority, now));
 });
+
+test('issuer authority cannot introduce whitespace-padded action identifiers', () => {
+  assert.throws(() => assertGrantAuthority('issuer', { ...grant, actions: [' read '] }, { ...authority, resourceActions: { reports: [' read '] } }, now), /FORBIDDEN/);
+});

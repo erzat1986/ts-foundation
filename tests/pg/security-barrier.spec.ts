@@ -7,7 +7,7 @@ import { PgSecurityBarrier } from '../../packages/tenant-postgres/src/security-b
 import { createPgFixture } from './fixture.js';
 const fixture = await createPgFixture();
 after(() => fixture.close());
-await fixture.pool.query("INSERT INTO foundation.tenant(id,name,local_state,provisioning_state,isolation_mode,version) SELECT id,id,'ACTIVE','READY','SHARED',1 FROM unnest(ARRAY['A','B','C','D','E','F','G','H','I','J','K']) id");
+await fixture.pool.query("INSERT INTO foundation.tenant(id,name,local_state,provisioning_state,isolation_mode,version) SELECT id,id,'ACTIVE','READY','SHARED',1 FROM unnest(ARRAY['A','B','C','D','E','F','G','H','I','J','K','L']) id");
 const factory = new TenantContextFactory({ async verify() { return { subjectId: 'subject', sessionRef: 'session', identityVersion: 1, verifiedAt: '2026-01-01T00:00:00Z' }; } }, { async assertCanSelect() {} });
 const actor = await factory.create('synthetic-test-identity', 'A');
 // 此文件只证明屏障原语；真正的grant/身份/路由资格由后续整合测试证明。
@@ -162,4 +162,22 @@ test('transaction-bound query callbacks cannot escape their authorization or mut
   await assert.rejects(() => leaked!('SELECT 1'), /TRANSACTION_CLOSED/);
   await barrier.finish(actor,ticket.id,async () => {},async query => { leaked=query; });
   await assert.rejects(() => leaked!('SELECT 1'), /TRANSACTION_CLOSED/);
+});
+
+
+test('database rejects null, empty, whitespace and duplicated grant actions', async () => {
+  await fixture.pool.query("INSERT INTO foundation.identity_subject(id) VALUES('issuer'),('recipient')");
+  for (const actions of [[null],[''],[' '],['read','read'],['read',null]]) {
+    await assert.rejects(fixture.pool.query("INSERT INTO foundation.access_grant(id,subject_id,target_tenant_id,resource,actions,include_descendants,valid_from,expires_at,state,version,issued_by) VALUES($1,'recipient','A','reports',$2,false,clock_timestamp(),clock_timestamp()+interval '1 hour','ACTIVE',1,'issuer')",[randomUUID(),actions]), (error: unknown) => typeof error === 'object' && error !== null && 'code' in error && error.code === '23514');
+  }
+  await fixture.pool.query("INSERT INTO foundation.access_grant(id,subject_id,target_tenant_id,resource,actions,include_descendants,valid_from,expires_at,state,version,issued_by) VALUES('valid-grant','recipient','A','reports',ARRAY['read','write'],false,clock_timestamp(),clock_timestamp()+interval '1 hour','ACTIVE',1,'issuer')");
+});
+test('deleted target records a conflict instead of remaining pending forever', async () => {
+  const ticket = await barrier.prepare(actor,{ kind: 'TENANT',targetId: 'L',expectedVersion: 1 },async () => {});
+  await fixture.pool.query("DELETE FROM foundation.tenant WHERE id='L'");
+  await assert.rejects(barrier.finish(actor,ticket.id,async () => {},async () => {}), /NOT_FOUND/);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_intent WHERE id=$1',[ticket.id])).rows[0].state,'CONFLICT');
+});
+test('malformed UUID shape returns the domain not-found error before SQL lookup', async () => {
+  await assert.rejects(barrier.finish(actor,'------------------------------------',async () => {},async () => {}), (error: unknown) => typeof error === 'object' && error !== null && 'code' in error && error.code === 'NOT_FOUND');
 });

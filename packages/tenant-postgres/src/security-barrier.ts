@@ -136,8 +136,8 @@ export class PgSecurityBarrier {
   }
   async finish(actor: TenantContext, intentId: string, authorize: AuthorizeChange, mutate: (query: TransactionQuery, target: SecurityTarget) => Promise<void>): Promise<'PENDING' | 'COMPLETE'> {
     assertTrustedContext(actor);
-    if (!/^[0-9a-f-]{36}$/i.test(intentId)) throw new TenantError('NOT_FOUND');
-    const client = await this.pool.connect(); let locked = false; let transaction = false; let broken = false; let failureRecorded = false;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(intentId)) throw new TenantError('NOT_FOUND');
+    const client = await this.pool.connect(); let locked = false; let transaction = false; let broken = false; let failureRecorded = false; let checkingTargetVersion = false;
     const onError = (): void => { broken = true; }; client.on('error',onError);
     try {
       const initial = await client.query<IntentRow>('SELECT * FROM foundation.security_intent WHERE id=$1',[intentId]);
@@ -160,7 +160,9 @@ export class PgSecurityBarrier {
       }
       if (intent.state === 'CANCELLED') throw new TenantError('VERSION_CONFLICT');
       if (intent.state === 'COMPLETE') { await client.query('COMMIT'); transaction = false; return 'COMPLETE'; }
+      checkingTargetVersion = true;
       await this.assertVersion((sql,values) => client.query(sql,values),target);
+      checkingTargetVersion = false;
       const unresolved = await client.query("SELECT 1 FROM foundation.security_effect WHERE state IN ('STARTED','UNKNOWN') AND (($1='TENANT' AND $2=ANY(ancestor_ids)) OR ($1='SUBJECT' AND actor_subject_id=$2) OR ($1='SESSION' AND actor_session_ref=$2) OR ($1='GRANT' AND $2=ANY(grant_ids))) LIMIT 1", [intent.kind,intent.target_id]);
       if (unresolved.rowCount) { await client.query('ROLLBACK'); transaction = false; return 'PENDING'; }
       await this.withQuery(client,query => mutate(query,target));
@@ -169,7 +171,7 @@ export class PgSecurityBarrier {
       return 'COMPLETE';
     } catch (error) {
       if (transaction && !broken) { try { await client.query('ROLLBACK'); transaction = false; } catch { broken = true; } }
-      if (!failureRecorded && !broken && isVersionConflict(error)) await client.query("UPDATE foundation.security_intent SET state='CONFLICT' WHERE id=$1 AND state NOT IN ('COMPLETE','CANCELLED')",[intentId]);
+      if (!failureRecorded && !broken && (isVersionConflict(error) || (checkingTargetVersion && typeof error === 'object' && error !== null && 'code' in error && error.code === 'NOT_FOUND'))) await client.query("UPDATE foundation.security_intent SET state='CONFLICT' WHERE id=$1 AND state NOT IN ('COMPLETE','CANCELLED')",[intentId]);
       throw error;
     } finally {
       try { if (locked && !broken && !this.tainted.has(client)) await this.unlock(client,false); else if (!broken && !this.tainted.has(client)) await client.query("SELECT set_config('lock_timeout','0',false)"); } catch { broken = true; }
