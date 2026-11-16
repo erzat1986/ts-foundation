@@ -27,3 +27,9 @@ test('issuer cannot expand target, action, descendants, expiry or self-grant', (
 test('issuer authority cannot introduce whitespace-padded action identifiers', () => {
   assert.throws(() => assertGrantAuthority('issuer', { ...grant, actions: [' read '] }, { ...authority, resourceActions: { reports: [' read '] } }, now), /FORBIDDEN/);
 });
+
+test('non-string runtime action elements reject with a domain error', () => {
+  for (const action of [1, true, {}, null]) {
+    assert.throws(() => assertGrantAuthority('issuer', { ...grant, actions: [action] as unknown as string[] }, authority, now), (error: unknown) => error instanceof Error && 'code' in error && error.code === 'FORBIDDEN');
+  }
+});
