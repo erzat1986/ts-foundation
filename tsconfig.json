@@ -6,6 +6,9 @@
     },
     {
       "path": "packages/tenant-contracts"
+    },
+    {
+      "path": "packages/tenant-postgres"
     }
   ]
 }
