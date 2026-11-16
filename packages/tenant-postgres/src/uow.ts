@@ -1,3 +1,4 @@
+import { TenantError } from '@ts-foundation/tenant-core';
 import type { TransactionScope, UnitOfWork } from '@ts-foundation/tenant-core';
 import type { Pool } from 'pg';
 import { PgTenantRepository } from './tenant-repository.js';
@@ -9,7 +10,7 @@ export class PgUnitOfWork implements UnitOfWork {
     let active = true;
     let broken: Error | undefined;
     const query: TransactionQuery = async (sql, values) => {
-      if (!active) throw new Error('TRANSACTION_CLOSED');
+      if (!active) throw new TenantError('TRANSACTION_CLOSED');
       return client.query(sql, values);
     };
     try {

@@ -30,10 +30,19 @@ test('T30 same key has exactly one owner; mismatched payload cannot replay', asy
   const store = new PgIdempotencyStore(pool);
   const key = { subjectId: 's', scope: 'root', operation: 'create', key: 'same' };
   const claimed = await Promise.all(Array.from({ length: 5 }, () => store.claim(key, 'hash-one')));
-  assert.equal(claimed.filter(x => x.created).length, 1);
+  assert.equal(claimed.filter(x => x.status === 'CLAIMED').length, 1);
+  assert.equal(claimed.filter(x => x.status === 'IN_PROGRESS').length, 4);
+  const owner = claimed.find(x => x.status === 'CLAIMED')!;
+  assert.equal(owner.status, 'CLAIMED');
+  if (owner.status !== 'CLAIMED') throw new Error('Missing owner');
+  await assert.rejects(store.complete(key, 'hash-one', 'wrong-owner', 'result-1'), /IDEMPOTENCY_CONFLICT/);
   await assert.rejects(store.claim(key, 'hash-two'), /IDEMPOTENCY_CONFLICT/);
-  await store.complete(key, 'hash-one', 'result-1');
-  assert.equal((await store.claim(key, 'hash-one')).resultRef, 'result-1');
+  await store.complete(key, 'hash-one', owner.ownerToken, 'result-1');
+  await store.complete(key, 'hash-one', owner.ownerToken, 'result-1');
+  await assert.rejects(store.complete(key, 'hash-one', owner.ownerToken, 'different-result'), /IDEMPOTENCY_CONFLICT/);
+  const replay = await store.claim(key, 'hash-one');
+  assert.equal(replay.status, 'COMPLETE');
+  if (replay.status === 'COMPLETE') assert.equal(replay.resultRef, 'result-1');
 });
 test('job lease grants one owner, expiry transfers ownership and fences the old worker', async () => {
   const store = new PgWorkflowStore(pool);

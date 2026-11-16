@@ -11,7 +11,7 @@ export interface TenantRepository {
   lockTree(): Promise<void>;
   listAncestors(id: string): Promise<readonly Tenant[]>;
   listTree(id: string, relation: 'ancestors' | 'descendants' | 'children', includeSelf: boolean): Promise<readonly Tenant[]>;
-  insertClosure(id: string, parentId: string | null): Promise<void>;
+  insertClosure(id: string, parentId: string | null, ancestorIds: readonly string[]): Promise<void>;
   rebuildClosure(maxDepth: number): Promise<number>;
 }
 export interface AuditEntry {

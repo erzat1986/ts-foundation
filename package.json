@@ -21,7 +21,8 @@
     "test:http": "node scripts/test-stage.mjs http",
     "test:workflow": "node scripts/test-stage.mjs workflow",
     "test:e2e": "node scripts/test-stage.mjs e2e",
-    "gate": "npm run typecheck && npm run lint && npm run test:contract && npm run test:core && npm run test:pack && npm run test:pg"
+    "gate": "npm run gate:foundation && npm run test:http && npm run test:workflow && npm run test:e2e",
+    "gate:foundation": "npm run typecheck && npm run lint && npm run test:contract && npm run test:core && npm run test:pack && npm run test:pg"
   },
   "devDependencies": {
     "typescript": "5.9.3",

@@ -65,3 +65,36 @@ test('closure repair is platform-only, audited and rejects cycles without replac
   assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.tenant_closure')).rows[0].n, before);
   await fixture.pool.query('UPDATE foundation.tenant SET parent_id=NULL WHERE id=$1', [root.id]);
 });
+
+test('rejects creation under incomplete or wrong-depth parent closure without partial state', async () => {
+  const root = await create('CorruptRoot', null); const child = await create('CorruptChild', root.id);
+  await fixture.pool.query('DELETE FROM foundation.tenant_closure WHERE ancestor_id=$1 AND descendant_id=$1', [root.id]);
+  const before = (await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.tenant')).rows[0].n;
+  await assert.rejects(create('MustFailMissingSelf', root.id), /INVALID_TREE/);
+  await registry.rebuildClosure(actor);
+  await fixture.pool.query('DELETE FROM foundation.tenant_closure WHERE ancestor_id=$1 AND descendant_id=$2', [root.id,child.id]);
+  await assert.rejects(create('MustFailMissingAncestor', child.id), /INVALID_TREE/);
+  await registry.rebuildClosure(actor);
+  await fixture.pool.query('UPDATE foundation.tenant_closure SET depth=9 WHERE ancestor_id=$1 AND descendant_id=$2', [root.id,child.id]);
+  await assert.rejects(create('MustFailWrongDepth', child.id), /INVALID_TREE/);
+  await registry.rebuildClosure(actor);
+  assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.tenant')).rows[0].n, before);
+});
+
+
+test('closure rebuild accepts exactly 64 nodes and creation rejects the 65th', async () => {
+  let parent = await create('DepthRoot', null);
+  for (let depth = 2; depth <= 64; depth++) parent = await create(`Depth${depth}`, parent.id);
+  await registry.rebuildClosure(actor);
+  assert.equal((await registry.listTree(actor, parent.id, 'ancestors', true)).length, 64);
+  await assert.rejects(create('Depth65', parent.id), /MAX_DEPTH/);
+});
+
+test('direct closure mutation takes its own transaction advisory lock', async () => {
+  await new PgUnitOfWork(fixture.pool).transaction(async tx => {
+    await tx.tenants.insert({ id: 'direct-root', parentId: null, name: 'Direct', localState: 'INACTIVE', provisioningState: 'PENDING', isolationMode: 'SHARED', version: 1 });
+    await tx.tenants.insertClosure('direct-root', null, []);
+    const locks = await fixture.pool.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype='advisory' AND classid=73001 AND objid=1 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())");
+    assert.ok(locks.rows[0].n > 0);
+  });
+});
