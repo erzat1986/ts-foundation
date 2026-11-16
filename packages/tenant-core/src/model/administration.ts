@@ -10,6 +10,8 @@ export interface IdentityManagementRepository {
   getEnabledSubjectVersion(subjectId: string): Promise<number>;
   assertCanDisableSubject(subjectId: string): Promise<void>;
   disableSubject(subjectId: string, expectedVersion: number): Promise<number>;
+  getOwnedSessionVersion(subjectId: string, sessionRef: string): Promise<number>;
+  revokeSession(subjectId: string, sessionRef: string, expectedVersion: number): Promise<number>;
   claimBootstrap(subjectId: string): Promise<void>;
   addMember(tenantId: string, subjectId: string): Promise<Membership>;
   assertMembershipNotPending(tenantId: string, subjectId: string): Promise<void>;

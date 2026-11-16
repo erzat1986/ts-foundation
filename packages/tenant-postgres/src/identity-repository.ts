@@ -26,6 +26,16 @@ export class PgIdentityRepository implements IdentityManagementRepository {
     if (!updated.rows[0]) throw new TenantError('VERSION_CONFLICT');
     return updated.rows[0].session_version;
   }
+  async getOwnedSessionVersion(subjectId: string, sessionRef: string): Promise<number> {
+    const result = await this.query<{ session_version: number }>('SELECT s.session_version FROM foundation.identity_session s WHERE s.id::text=$1 AND s.subject_id=$2', [sessionRef,subjectId]);
+    if (!result.rows[0]) throw new TenantError('NOT_FOUND');
+    return result.rows[0].session_version;
+  }
+  async revokeSession(subjectId: string, sessionRef: string, expectedVersion: number): Promise<number> {
+    const result = await this.query<{ session_version: number }>('DELETE FROM foundation.identity_session WHERE id::text=$1 AND subject_id=$2 AND session_version=$3 RETURNING session_version', [sessionRef,subjectId,expectedVersion]);
+    if (!result.rows[0]) throw new TenantError('VERSION_CONFLICT');
+    return result.rows[0].session_version;
+  }
   async claimBootstrap(subjectId: string): Promise<void> {
     const result = await this.query('INSERT INTO foundation.bootstrap(singleton,subject_id) VALUES(true,$1) ON CONFLICT DO NOTHING RETURNING singleton', [subjectId]);
     if (result.rowCount !== 1) throw new TenantError('ALREADY_INITIALIZED');

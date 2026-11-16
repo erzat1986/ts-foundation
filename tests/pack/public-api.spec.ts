@@ -22,5 +22,7 @@ test('PostgreSQL membership revocation exposes a fixed facade, not caller-contro
 test('subject disable is exposed only through an actor-authorized facade', () => {
   assert.equal('disableSubject' in postgres.PgSessionIdentityAdapter.prototype, false);
   assert.equal(typeof postgres.PgIdentityAdministrationService, 'function');
+  assert.equal(typeof postgres.PgIdentityAdministrationService.prototype.revokeSession, 'function');
+  assert.equal(typeof postgres.PgIdentityAdministrationService.prototype.resumeRevokeSession, 'function');
   assert.equal('PgSecurityChangeCoordinator' in postgres, false);
 });

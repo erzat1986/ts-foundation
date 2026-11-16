@@ -23,4 +23,12 @@ export class PgIdentityAdministrationService {
   resumeDisableSubject(actor: TenantContext, intentId: string): Promise<SecurityChangeResult<void>> {
     return this.service.resumeDisableSubject(actor, intentId);
   }
+
+  revokeSession(actor: TenantContext, sessionRef: string): Promise<SecurityChangeResult<void>> {
+    return this.service.revokeSession(actor, sessionRef);
+  }
+
+  resumeRevokeSession(actor: TenantContext, intentId: string): Promise<SecurityChangeResult<void>> {
+    return this.service.resumeRevokeSession(actor, intentId);
+  }
 }

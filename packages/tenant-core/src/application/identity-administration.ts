@@ -1,9 +1,10 @@
 import type { TenantContext } from '../model/identity.js';
-import type { SubjectSecurityTarget, SecurityChangeResult } from '../model/security-change.js';
+import type { SessionSecurityTarget, SubjectSecurityTarget, SecurityChangeResult } from '../model/security-change.js';
 import type { Clock, SecurityChangeCoordinator, TransactionScope, UnitOfWork } from '../ports/index.js';
+import { TenantError } from '../model/error.js';
 import { managementEvent } from './management-event.js';
 
-/** 通过平台管理权与安全屏障停用身份，不提供无操作者的写入口。 */
+/** 使用可信actor与安全屏障执行身份停用和会话撤销。 */
 export class SubjectAdministrationService {
   constructor(private readonly uow: UnitOfWork, private readonly nextId: () => string, private readonly clock: Clock, private readonly securityChanges: SecurityChangeCoordinator) {}
 
@@ -32,6 +33,34 @@ export class SubjectAdministrationService {
         const version = await tx.identities.disableSubject(persisted.targetId, persisted.expectedVersion);
         await managementEvent(tx, this.nextId, this.clock, actor.subjectId, `identity:${persisted.targetId}`, version, 'identity.disable');
       });
+  }
+
+  async revokeSession(actor: TenantContext, sessionRef: string): Promise<SecurityChangeResult<void>> {
+    if (!sessionRef || sessionRef === actor.sessionRef) throw new TenantError('INVALID_INPUT');
+    const expectedVersion = await this.uow.transaction(async tx => {
+      await tx.identities.verifyIdentity(actor);
+      return tx.identities.getOwnedSessionVersion(actor.subjectId, sessionRef);
+    });
+    const target: SessionSecurityTarget = { kind: 'SESSION', targetId: sessionRef, expectedVersion };
+    return this.securityChanges.run<SessionSecurityTarget, void>(actor, target,
+      (tx, persisted) => this.authorizeSessionRevocation(tx, actor, persisted),
+      (tx, persisted) => this.applySessionRevocation(tx, actor, persisted));
+  }
+
+  async resumeRevokeSession(actor: TenantContext, intentId: string): Promise<SecurityChangeResult<void>> {
+    return this.securityChanges.resume<SessionSecurityTarget, void>(actor, intentId, 'SESSION',
+      (tx, persisted) => this.authorizeSessionRevocation(tx, actor, persisted),
+      (tx, persisted) => this.applySessionRevocation(tx, actor, persisted));
+  }
+
+  private async applySessionRevocation(tx: TransactionScope, actor: TenantContext, target: SessionSecurityTarget): Promise<void> {
+    const version = await tx.identities.revokeSession(actor.subjectId, target.targetId, target.expectedVersion);
+    await managementEvent(tx, this.nextId, this.clock, actor.subjectId, `session:${target.targetId}`, version, 'identity.session.revoke');
+  }
+
+  private async authorizeSessionRevocation(tx: TransactionScope, actor: TenantContext, target: SessionSecurityTarget): Promise<void> {
+    await tx.identities.verifyIdentity(actor);
+    if (target.targetId === actor.sessionRef) throw new TenantError('INVALID_INPUT');
   }
 
   private async authorize(tx: TransactionScope, actor: TenantContext, target: SubjectSecurityTarget): Promise<void> {
