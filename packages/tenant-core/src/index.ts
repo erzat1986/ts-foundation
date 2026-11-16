@@ -7,6 +7,7 @@ export * from './ports/index.js';
 export * from './application/tenant-registry.js';
 export * from './policies/tenant-tree.js';
 export * from './model/administration.js';
+export * from './model/security-change.js';
 export * from './application/bootstrap.js';
 export * from './application/membership.js';
 export * from './application/administrator.js';

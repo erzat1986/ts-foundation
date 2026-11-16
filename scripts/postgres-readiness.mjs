@@ -1,0 +1,18 @@
+export async function waitForStablePostgres(probe, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const intervalMs = options.intervalMs ?? 250;
+  const stableReads = options.stableReads ?? 3;
+  const sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const deadline = Date.now() + timeoutMs;
+  let previous;
+  let consecutive = 0;
+  while (Date.now() < deadline) {
+    let current;
+    try { current = await probe(); } catch { current = null; }
+    if (typeof current === 'string' && current.length > 0 && current === previous) consecutive++;
+    else { previous = current; consecutive = typeof current === 'string' && current.length > 0 ? 1 : 0; }
+    if (consecutive >= stableReads) return;
+    await sleep(intervalMs);
+  }
+  throw new Error('PG_POSTMASTER_DID_NOT_STABILIZE');
+}

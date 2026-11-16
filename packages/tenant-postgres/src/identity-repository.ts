@@ -26,9 +26,13 @@ export class PgIdentityRepository implements IdentityManagementRepository {
     const result = await this.query<Membership>(`INSERT INTO foundation.membership(tenant_id,subject_id,state,version) VALUES($1,$2,'ACTIVE',1) ON CONFLICT(tenant_id,subject_id) DO UPDATE SET state='ACTIVE',version=foundation.membership.version+1 RETURNING tenant_id AS "tenantId",subject_id AS "subjectId",state,version`, [tenantId,subjectId]);
     return result.rows[0]!;
   }
-  async removeMember(tenantId: string, subjectId: string): Promise<Membership> {
-    const result = await this.query<Membership>(`UPDATE foundation.membership SET state='REVOKED',version=version+1 WHERE tenant_id=$1 AND subject_id=$2 AND state='ACTIVE' RETURNING tenant_id AS "tenantId",subject_id AS "subjectId",state,version`, [tenantId,subjectId]);
-    if (!result.rows[0]) throw new TenantError('NOT_FOUND');
+  async assertMembershipNotPending(tenantId: string, subjectId: string): Promise<void> {
+    const result = await this.query('SELECT 1 FROM foundation.security_intent WHERE kind=\'MEMBERSHIP\' AND target_id=$1 AND subject_id=$2 AND state NOT IN (\'COMPLETE\',\'CANCELLED\') LIMIT 1', [tenantId,subjectId]);
+    if (result.rowCount) throw new TenantError('SECURITY_PENDING');
+  }
+  async removeMember(tenantId: string, subjectId: string, expectedVersion: number): Promise<Membership> {
+    const result = await this.query<Membership>(`UPDATE foundation.membership SET state='REVOKED',version=version+1 WHERE tenant_id=$1 AND subject_id=$2 AND state='ACTIVE' AND version=$3 RETURNING tenant_id AS "tenantId",subject_id AS "subjectId",state,version`, [tenantId,subjectId,expectedVersion]);
+    if (!result.rows[0]) throw new TenantError('VERSION_CONFLICT');
     return result.rows[0];
   }
   async listMemberships(subjectId: string): Promise<readonly Membership[]> {

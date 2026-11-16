@@ -1,8 +1,9 @@
 import { Pool } from 'pg';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { BootstrapService, MembershipService, AdministratorService } from '../../packages/tenant-core/src/index.js';
-import { PgUnitOfWork, PgSessionIdentityAdapter, PgManagementPolicy } from '../../packages/tenant-postgres/src/index.js';
+import { BootstrapService, AdministratorService } from '../../packages/tenant-core/src/index.js';
+import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
+import { PgUnitOfWork, PgSessionIdentityAdapter, PgManagementPolicy, PgMembershipService } from '../../packages/tenant-postgres/src/index.js';
 import { createPgFixture } from './fixture.js';
 const fixture = await createPgFixture();
 after(() => fixture.close());
@@ -13,7 +14,7 @@ let seq = 0;
 const id = () => `auth-${++seq}`;
 const clock = { now: () => new Date().toISOString() };
 const bootstrap = new BootstrapService(uow, id, clock);
-const members = new MembershipService(uow, id, clock);
+const members = new PgMembershipService(fixture.pool);
 const admins = new AdministratorService(uow, id, clock);
 
 async function identity(subjectId: string) {
@@ -37,7 +38,8 @@ test('T01 concurrent bootstrap has one winner and no partial root/owner/audit', 
 });
 async function ownerContext() {
   const row = (await fixture.pool.query("SELECT subject_id FROM foundation.administrator WHERE is_owner AND state='ACTIVE' LIMIT 1")).rows[0];
-  return { ...await sessions.verify(row.subject_id === first.verified.subjectId ? first.token : second.token), selectedTenantId: rootId };
+  const token = row.subject_id === first.verified.subjectId ? first.token : second.token;
+  return new TenantContextFactory(sessions, { async assertCanSelect() {} }).create(token, rootId);
 }
 test('T09 member identity is per tenant; ordinary membership grants no admin rights', async () => {
   const owner = await ownerContext();
@@ -94,7 +96,7 @@ test('external identity providers can revalidate without creating local sessions
   const revalidate = async (candidate: typeof identity) => {
     if (!active || candidate.subjectId !== identity.subjectId || candidate.sessionRef !== identity.sessionRef || candidate.identityVersion !== identity.identityVersion) throw new Error('UNAUTHENTICATED');
   };
-  const externalMembers = new MembershipService(new PgUnitOfWork(fixture.pool, revalidate), id, clock);
+  const externalMembers = new PgMembershipService(fixture.pool, { identityRevalidator: revalidate });
   assert.deepEqual(await externalMembers.listOwnMemberships(identity), []);
   assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.identity_session WHERE subject_id=$1', [identity.subjectId])).rows[0].n, 0);
   active = false;
@@ -121,7 +123,7 @@ test('membership administration succeeds with a one-connection pool', async () =
   const owner = await ownerContext();
   const limited = new Pool({ ...fixture.pool.options, max: 1, connectionTimeoutMillis: 250 });
   try {
-    const service = new MembershipService(new PgUnitOfWork(limited), id, clock);
+    const service = new PgMembershipService(limited);
     await service.addMember(owner, rootId, first.verified.subjectId);
   } finally { await limited.end(); }
 });

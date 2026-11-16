@@ -6,12 +6,14 @@ import { assertTrustedContext } from '@ts-foundation/tenant-runtime-node';
 import type { TransactionQuery } from './tenant-repository.js';
 const SAFETY_LOCK = [73002, 1] as const; // 单个foundation控制面schema对应一个installation。
 export interface PermitSnapshot { readonly ancestorIds: readonly string[]; readonly grantIds: readonly string[]; readonly treeVersion: number; readonly routeVersion: number | null; }
-export interface SecurityTarget { readonly kind: 'TENANT' | 'SUBJECT' | 'SESSION' | 'GRANT'; readonly targetId: string; readonly expectedVersion: number; }
+export type SecurityTarget =
+  | { readonly kind: 'TENANT' | 'SUBJECT' | 'SESSION' | 'GRANT'; readonly targetId: string; readonly expectedVersion: number }
+  | { readonly kind: 'MEMBERSHIP'; readonly targetId: string; readonly subjectId: string; readonly expectedVersion: number };
 export interface EffectReceipt { readonly providerId: string; readonly receiptReference: string; }
 export interface EffectLease { readonly effectId: string; readonly signal: AbortSignal; complete(receipt?: EffectReceipt): Promise<void>; fail(receipt: EffectReceipt): Promise<void>; unknown(receipt?: EffectReceipt): Promise<void>; release(): Promise<void>; }
 type AuthorizePermit = (query: TransactionQuery, blockedGrants: readonly string[]) => Promise<PermitSnapshot>;
 type AuthorizeChange = (query: TransactionQuery, target: SecurityTarget) => Promise<void>;
-interface IntentRow { id: string; kind: SecurityTarget['kind']; target_id: string; expected_version: number; actor_subject_id: string; actor_session_ref: string; state: string; }
+interface IntentRow { id: string; kind: SecurityTarget['kind']; target_id: string; subject_id: string | null; expected_version: number; actor_subject_id: string; actor_session_ref: string; state: string; }
 const isVersionConflict = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === 'VERSION_CONFLICT';
 const isLockTimeout = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === '55P03';
 
@@ -54,8 +56,10 @@ export class PgSecurityBarrier {
       SUBJECT: 'SELECT session_version AS version FROM foundation.identity_subject WHERE id=$1',
       SESSION: 'SELECT session_version AS version FROM foundation.identity_session WHERE id::text=$1',
       GRANT: 'SELECT version FROM foundation.access_grant WHERE id=$1',
+      MEMBERSHIP: 'SELECT version FROM foundation.membership WHERE tenant_id=$1 AND subject_id=$2',
     };
-    const result = await query<{ version: number }>(statements[target.kind],[target.targetId]);
+    if (target.kind === 'MEMBERSHIP' && (!target.subjectId || target.subjectId.length > 128)) throw new TenantError('INVALID_INPUT');
+    const result = await query<{ version: number }>(statements[target.kind],target.kind === 'MEMBERSHIP' ? [target.targetId,target.subjectId] : [target.targetId]);
     if (!result.rows[0]) throw new TenantError('NOT_FOUND');
     if (result.rows[0].version !== target.expectedVersion) throw new TenantError('VERSION_CONFLICT');
   }
@@ -81,7 +85,7 @@ export class PgSecurityBarrier {
       const snapshot = await this.withQuery(client,query => authorize(query,blockedGrants));
       if (!snapshot.ancestorIds.includes(scope.targetTenantId) || snapshot.ancestorIds.length > 64 || new Set(snapshot.ancestorIds).size !== snapshot.ancestorIds.length) throw new TenantError('INVALID_TREE');
       if (snapshot.grantIds.some(id => blockedGrants.includes(id))) throw new TenantError('SECURITY_PENDING');
-      if (pending.rows.some(i => (i.kind === 'TENANT' && snapshot.ancestorIds.includes(i.target_id)) || (i.kind === 'SUBJECT' && i.target_id === actor.subjectId) || (i.kind === 'SESSION' && i.target_id === actor.sessionRef))) throw new TenantError('SECURITY_PENDING');
+      if (pending.rows.some(i => (i.kind === 'TENANT' && snapshot.ancestorIds.includes(i.target_id)) || (i.kind === 'SUBJECT' && i.target_id === actor.subjectId) || (i.kind === 'SESSION' && i.target_id === actor.sessionRef) || (i.kind === 'MEMBERSHIP' && i.target_id === scope.targetTenantId && i.subject_id === actor.subjectId))) throw new TenantError('SECURITY_PENDING');
       const freeze = await client.query<{ mode: string }>('SELECT mode FROM foundation.security_freeze WHERE tenant_id=ANY($1::text[])', [snapshot.ancestorIds]);
       if (freeze.rows.some(f => f.mode === 'ALL_FROZEN' || kind !== 'READ')) throw new TenantError('TENANT_FROZEN');
       await client.query('INSERT INTO foundation.security_effect(id,actor_subject_id,actor_session_ref,target_tenant_id,resource,action,kind,identity_version,tree_version,route_version,ancestor_ids,grant_ids,backend_pid,state,provider_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,pg_backend_pid(),$13,$14)', [effectId,actor.subjectId,actor.sessionRef,scope.targetTenantId,scope.resource,scope.action,kind,actor.identityVersion,snapshot.treeVersion,snapshot.routeVersion,snapshot.ancestorIds,snapshot.grantIds,'STARTED',effectProviderId ?? null]);
@@ -134,7 +138,9 @@ export class PgSecurityBarrier {
   }
   async prepare(actor: TenantContext, target: SecurityTarget, authorize: AuthorizeChange): Promise<{ id: string }> {
     assertTrustedContext(actor);
-    if (!['TENANT','SUBJECT','SESSION','GRANT'].includes(target.kind) || !target.targetId || !Number.isSafeInteger(target.expectedVersion) || target.expectedVersion < 1 || target.expectedVersion > 2147483647) throw new TenantError('INVALID_INPUT');
+    if (!['TENANT','SUBJECT','SESSION','GRANT','MEMBERSHIP'].includes(target.kind) || !target.targetId || !Number.isSafeInteger(target.expectedVersion) || target.expectedVersion < 1 || target.expectedVersion > 2147483647) throw new TenantError('INVALID_INPUT');
+    const targetSubjectId = target.kind === 'MEMBERSHIP' ? target.subjectId : null;
+    if (target.kind === 'MEMBERSHIP' && (!targetSubjectId || targetSubjectId.length > 128)) throw new TenantError('INVALID_INPUT');
     const client = await this.pool.connect(); let locked = false; let broken = false; let registration = false;
     const onError = (): void => { broken = true; }; client.on('error',onError);
     try {
@@ -144,7 +150,7 @@ export class PgSecurityBarrier {
       await this.assertVersion((sql,values) => client.query(sql,values),target);
       const id = randomUUID();
       // 与许可登记共用短事务锁；提交阻断标记后才返回票据。
-      await client.query("INSERT INTO foundation.security_intent(id,kind,target_id,expected_version,actor_subject_id,actor_session_ref,state) VALUES($1,$2,$3,$4,$5,$6,'PENDING')", [id,target.kind,target.targetId,target.expectedVersion,actor.subjectId,actor.sessionRef]);
+      await client.query("INSERT INTO foundation.security_intent(id,kind,target_id,subject_id,expected_version,actor_subject_id,actor_session_ref,state) VALUES($1,$2,$3,$4,$5,$6,$7,'PENDING')", [id,target.kind,target.targetId,targetSubjectId,target.expectedVersion,actor.subjectId,actor.sessionRef]);
       await client.query('COMMIT'); registration = false;
       return { id };
     } finally {
@@ -167,7 +173,9 @@ export class PgSecurityBarrier {
       const intent = result.rows[0];
       if (!intent) throw new TenantError('NOT_FOUND');
       if (intent.actor_subject_id !== actor.subjectId || intent.actor_session_ref !== actor.sessionRef) throw new TenantError('FORBIDDEN');
-      const target: SecurityTarget = { kind: intent.kind, targetId: intent.target_id, expectedVersion: intent.expected_version };
+      const target: SecurityTarget = intent.kind === 'MEMBERSHIP'
+        ? { kind: intent.kind, targetId: intent.target_id, subjectId: intent.subject_id ?? '', expectedVersion: intent.expected_version }
+        : { kind: intent.kind, targetId: intent.target_id, expectedVersion: intent.expected_version };
       await client.query('BEGIN'); transaction = true;
       try { await this.withQuery(client,query => authorize(query,target)); }
       catch (error) {
@@ -181,7 +189,7 @@ export class PgSecurityBarrier {
       checkingTargetVersion = true;
       await this.assertVersion((sql,values) => client.query(sql,values),target);
       checkingTargetVersion = false;
-      const unresolved = await client.query("SELECT 1 FROM foundation.security_effect WHERE state IN ('STARTED','UNKNOWN') AND (($1='TENANT' AND $2=ANY(ancestor_ids)) OR ($1='SUBJECT' AND actor_subject_id=$2) OR ($1='SESSION' AND actor_session_ref=$2) OR ($1='GRANT' AND $2=ANY(grant_ids))) LIMIT 1", [intent.kind,intent.target_id]);
+      const unresolved = await client.query("SELECT 1 FROM foundation.security_effect WHERE state IN ('STARTED','UNKNOWN') AND (($1='TENANT' AND $2=ANY(ancestor_ids)) OR ($1='SUBJECT' AND actor_subject_id=$2) OR ($1='SESSION' AND actor_session_ref=$2) OR ($1='GRANT' AND $2=ANY(grant_ids)) OR ($1='MEMBERSHIP' AND target_tenant_id=$2 AND actor_subject_id=$3)) LIMIT 1", [intent.kind,intent.target_id,intent.subject_id]);
       if (unresolved.rowCount) { await client.query('ROLLBACK'); transaction = false; return 'PENDING'; }
       await this.withQuery(client,query => mutate(query,target));
       await client.query("UPDATE foundation.security_intent SET state='COMPLETE' WHERE id=$1",[intentId]);

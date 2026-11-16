@@ -10,7 +10,8 @@ export interface IdentityManagementRepository {
   disableSubject(subjectId: string): Promise<void>;
   claimBootstrap(subjectId: string): Promise<void>;
   addMember(tenantId: string, subjectId: string): Promise<Membership>;
-  removeMember(tenantId: string, subjectId: string): Promise<Membership>;
+  assertMembershipNotPending(tenantId: string, subjectId: string): Promise<void>;
+  removeMember(tenantId: string, subjectId: string, expectedVersion: number): Promise<Membership>;
   listMemberships(subjectId: string): Promise<readonly Membership[]>;
   grantAdministrator(grant: AdministratorGrant): Promise<void>;
   getAdministrator(id: string): Promise<AdministratorGrant | null>;

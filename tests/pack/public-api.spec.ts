@@ -13,3 +13,8 @@ test('PostgreSQL business permits expose receipt-bound effect execution and reco
   assert.equal('runAuthorizedEffect' in service, true);
   assert.equal('reconcileEffect' in service, true);
 });
+
+test('PostgreSQL membership revocation exposes a fixed facade, not caller-controlled security callbacks', () => {
+  assert.equal(typeof postgres.PgMembershipService, 'function');
+  assert.equal('PgSecurityChangeCoordinator' in postgres, false);
+});
