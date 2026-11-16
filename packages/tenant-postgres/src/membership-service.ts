@@ -9,7 +9,7 @@ export class PgMembershipService {
   private readonly service: MembershipService;
 
   constructor(pool: Pool, options: { lockTimeoutMs?: number; identityRevalidator?: IdentityRevalidator } = {}) {
-    const unitOfWork: UnitOfWork = new PgUnitOfWork(pool, options.identityRevalidator);
+    const unitOfWork: UnitOfWork = new PgUnitOfWork(pool, options.identityRevalidator, options.lockTimeoutMs);
     const securityChanges = new PgSecurityChangeCoordinator(pool, options);
     const clock: Clock = { now: () => new Date().toISOString() };
     this.service = new MembershipService(unitOfWork, randomUUID, clock, securityChanges);

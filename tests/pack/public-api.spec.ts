@@ -26,6 +26,11 @@ test('business grant revocation exposes a fixed actor-authorized facade', () => 
   assert.equal('PgSecurityChangeCoordinator' in postgres, false);
 });
 
+test('business grant issuance requires the host authority adapter and exposes a fixed facade', () => {
+  assert.equal(typeof postgres.PgAccessGrantIssuanceService, 'function');
+  assert.equal('PgBusinessGrantRepository' in postgres, false);
+});
+
 test('subject disable is exposed only through an actor-authorized facade', () => {
   assert.equal('disableSubject' in postgres.PgSessionIdentityAdapter.prototype, false);
   assert.equal(typeof postgres.PgIdentityAdministrationService, 'function');

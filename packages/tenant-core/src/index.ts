@@ -14,5 +14,6 @@ export * from './application/administrator.js';
 export * from './application/identity.js';
 export * from './application/identity-administration.js';
 export * from './application/business-grant-administration.js';
+export * from './application/business-grant-issuance.js';
 export * from './model/access-grant.js';
 export * from './policies/authorization.js';

@@ -22,6 +22,13 @@ export class PgBusinessGrantRepository implements BusinessGrantRepository {
     return result.rows[0] ? toGrant(result.rows[0]) : null;
   }
 
+  async insertAccessGrant(grant: AccessGrant, issuerId: string): Promise<void> {
+    await this.query('INSERT INTO foundation.access_grant(id,subject_id,target_tenant_id,resource,actions,include_descendants,valid_from,expires_at,state,version,issued_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)', [
+      grant.id, grant.subjectId, grant.targetTenantId, grant.resource, grant.actions, grant.includeDescendants,
+      grant.validFrom, grant.expiresAt, grant.state, grant.version, issuerId,
+    ]);
+  }
+
   async revokeAccessGrant(id: string, expectedVersion: number): Promise<AccessGrant> {
     const current = await this.getAccessGrant(id);
     if (!current) throw new TenantError('NOT_FOUND');

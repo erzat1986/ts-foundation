@@ -11,7 +11,7 @@ export class PgAccessGrantAdministrationService {
 
   constructor(pool: Pool, options: { lockTimeoutMs?: number; identityRevalidator?: IdentityRevalidator } = {}) {
     const clock: Clock = { now: () => new Date().toISOString() };
-    this.service = new BusinessGrantAdministrationService(new PgUnitOfWork(pool, options.identityRevalidator),
+    this.service = new BusinessGrantAdministrationService(new PgUnitOfWork(pool, options.identityRevalidator, options.lockTimeoutMs),
       randomUUID, clock, new PgSecurityChangeCoordinator(pool, options));
   }
 

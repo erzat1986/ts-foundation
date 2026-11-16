@@ -8,3 +8,4 @@ export * from './business-permit.js';
 export * from './membership-service.js';
 export * from './identity-administration-service.js';
 export * from './business-grant-administration-service.js';
+export * from './business-grant-issuance-service.js';

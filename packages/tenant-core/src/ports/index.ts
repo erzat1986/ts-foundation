@@ -3,7 +3,7 @@ import type { Tenant } from '../model/tenant.js';
 import type { BusinessScope, PermitKind, TenantContext, VerifiedIdentity } from '../model/identity.js';
 import type { JsonValue } from '../model/config.js';
 import type { SecurityChangeTarget, SecurityChangeResult } from '../model/security-change.js';
-import type { AccessGrant } from '../model/access-grant.js';
+import type { AccessGrant, GrantAuthority } from '../model/access-grant.js';
 
 export interface Clock { now(): string; }
 export interface IdentityAdapter { verify(credential: unknown): Promise<VerifiedIdentity>; }
@@ -29,6 +29,15 @@ export interface AuditEntry {
 export interface BusinessGrantRepository {
   getAccessGrant(id: string): Promise<AccessGrant | null>;
   revokeAccessGrant(id: string, expectedVersion: number): Promise<AccessGrant>;
+  insertAccessGrant(grant: AccessGrant, issuerId: string): Promise<void>;
+}
+export interface GrantAuthorityRequest {
+  readonly targetTenantId: string;
+  readonly resource: string;
+  readonly actions: readonly string[];
+}
+export interface GrantAuthorityPolicy {
+  grantAuthority(actor: TenantContext, request: GrantAuthorityRequest): Promise<GrantAuthority>;
 }
 export interface OutboxEntry {
   readonly eventId: string;

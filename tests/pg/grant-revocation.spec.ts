@@ -87,6 +87,24 @@ test('concurrent duplicate grant revocations produce one completion and no linge
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.audit WHERE aggregate_id='grant:grant-revoke-concurrent' AND action='business-grant.revoke'")).rows[0].n, 1);
 });
 
+test('grant revocation applies the configured timeout while waiting for the tenant tree lock', async () => {
+  await addGrant('grant-revoke-lock-timeout');
+  const client = await fixture.pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(73001,1)');
+    await assert.rejects(
+      new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 25 }).revokeGrant(actor.context, 'grant-revoke-lock-timeout'),
+      (error: unknown) => (error as { code?: string }).code === '55P03',
+    );
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
+  assert.equal((await fixture.pool.query("SELECT state FROM foundation.access_grant WHERE id='grant-revoke-lock-timeout'")).rows[0].state, 'ACTIVE');
+  assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.security_intent WHERE kind='GRANT' AND target_id='grant-revoke-lock-timeout'")).rows[0].n, 0);
+});
+
 test('a manager who loses grant:revoke authority cannot resume a pending grant revocation', async () => {
   const limitedManager = await createIdentity('grant-limited-manager');
   await fixture.pool.query("INSERT INTO foundation.administrator(id,subject_id,scope_type,scope_tenant_id,actions,is_owner,state,version) VALUES ('grant-limited-auth','grant-limited-manager','SUBTREE','grant-tenant',ARRAY['grant:revoke'],false,'ACTIVE',1)");
