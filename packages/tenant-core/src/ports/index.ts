@@ -10,6 +10,9 @@ export interface TenantRepository {
   updateVersioned(tenant: Tenant, expectedVersion: number): Promise<void>;
   lockTree(): Promise<void>;
   listAncestors(id: string): Promise<readonly Tenant[]>;
+  listTree(id: string, relation: 'ancestors' | 'descendants' | 'children', includeSelf: boolean): Promise<readonly Tenant[]>;
+  insertClosure(id: string, parentId: string | null): Promise<void>;
+  rebuildClosure(maxDepth: number): Promise<number>;
 }
 export interface AuditEntry {
   readonly eventId: string;

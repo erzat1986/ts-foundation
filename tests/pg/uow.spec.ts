@@ -1,20 +1,15 @@
-import { test, before, after } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { Pool } from 'pg';
+import { createPgFixture } from './fixture.js';
 import { PgUnitOfWork, PgIdempotencyStore, PgWorkflowStore } from '../../packages/tenant-postgres/src/index.js';
 
-const project = process.env['TS_FOUNDATION_TEST_PROJECT'];
-if (!project?.startsWith('tsf-tenant-')) throw new Error('Use npm run test:pg for an isolated test database');
-const endpoint = execFileSync('docker', ['compose', '-p', project, '-f', 'compose.test.yaml', 'port', 'postgres', '5432'], { encoding: 'utf8' }).trim();
-const pool = new Pool({ host: '127.0.0.1', port: Number(endpoint.split(':').at(-1)), user: 'postgres', database: 'foundation_test', max: 6 });
+const fixture = await createPgFixture();
+const pool = fixture.pool;
 const uow = new PgUnitOfWork(pool);
 const base = { id: 'root', parentId: null, name: 'Root', localState: 'INACTIVE', provisioningState: 'PENDING', isolationMode: 'SHARED', version: 1 } as const;
 const audit = { eventId: 'e1', aggregateId: 'root', aggregateVersion: 1, actorId: 'subject', action: 'create', requestId: 'request', occurredAt: '2026-01-01T00:00:00Z' };
 const outbox = { eventId: 'e1', aggregateId: 'root', aggregateVersion: 1, type: 'tenant.created', payload: { tenantId: 'root' }, occurredAt: audit.occurredAt };
-before(async () => { await pool.query(readFileSync('packages/tenant-postgres/migrations/001-control-plane.sql', 'utf8')); });
-after(async () => { await pool.end(); });
+after(() => fixture.close());
 
 test('T29/T31 rollback removes tenant, audit and outbox; commit stores all three', async () => {
   await assert.rejects(uow.transaction(async tx => {

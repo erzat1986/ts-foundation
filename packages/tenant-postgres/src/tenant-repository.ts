@@ -21,7 +21,35 @@ export class PgTenantRepository implements TenantRepository {
     await this.query('SELECT pg_advisory_xact_lock(73001,1)');
   }
   async listAncestors(id: string): Promise<readonly Tenant[]> {
-    const result = await this.query<Tenant>(`SELECT ${columns.split(', ').map(c => 't.'+c).join(', ')} FROM foundation.tenant t JOIN foundation.tenant_closure c ON t.id=c.ancestor_id WHERE c.descendant_id=$1 AND c.depth>0 ORDER BY c.depth ASC`, [id]);
+    return this.listTree(id, 'ancestors', false);
+  }
+  async listTree(id: string, relation: 'ancestors' | 'descendants' | 'children', includeSelf: boolean): Promise<readonly Tenant[]> {
+    if (!['ancestors','descendants','children'].includes(relation)) throw new Error('INVALID_INPUT');
+    const ancestor = relation === 'ancestors';
+    const selected = ancestor ? 'ancestor_id' : 'descendant_id';
+    const filter = ancestor ? 'descendant_id' : 'ancestor_id';
+    const maxDepth = relation === 'children' ? 1 : 2147483647;
+    const qualified = columns.split(', ').map(c => 't.'+c).join(', ');
+    const result = await this.query<Tenant>(`SELECT ${qualified} FROM foundation.tenant t JOIN foundation.tenant_closure c ON t.id=c.${selected} WHERE c.${filter}=$1 AND c.depth BETWEEN $2 AND $3 ORDER BY c.depth,t.id`, [id,includeSelf ? 0 : 1,maxDepth]);
     return result.rows;
+  }
+  async insertClosure(id: string, parentId: string | null): Promise<void> {
+    await this.query('INSERT INTO foundation.tenant_closure(ancestor_id,descendant_id,depth) SELECT ancestor_id,$1,depth+1 FROM foundation.tenant_closure WHERE descendant_id=$2 UNION ALL SELECT $1,$1,0', [id,parentId]);
+    await this.query('UPDATE foundation.tree_version SET version=version+1 WHERE singleton');
+  }
+  async rebuildClosure(maxDepth: number): Promise<number> {
+    const result = await this.query<{ ancestor_id: string; descendant_id: string; depth: number; cycle: boolean; parent_id: string | null }>(`
+      WITH RECURSIVE lineage AS (
+        SELECT id AS ancestor_id,id AS descendant_id,parent_id,0 AS depth,ARRAY[id] AS path,false AS cycle FROM foundation.tenant
+        UNION ALL
+        SELECT t.id,c.descendant_id,t.parent_id,c.depth+1,c.path||t.id,t.id=ANY(c.path)
+        FROM lineage c JOIN foundation.tenant t ON t.id=c.parent_id WHERE NOT c.cycle AND c.depth<$1
+      ) SELECT ancestor_id,descendant_id,parent_id,depth,cycle FROM lineage`, [maxDepth]);
+    if (result.rows.some(row => row.cycle)) throw new Error('INVALID_TREE');
+    if (result.rows.some(row => row.depth >= maxDepth)) throw new Error('MAX_DEPTH');
+    await this.query('DELETE FROM foundation.tenant_closure');
+    await this.query('INSERT INTO foundation.tenant_closure(ancestor_id,descendant_id,depth) SELECT * FROM unnest($1::text[],$2::text[],$3::integer[])', [result.rows.map(x => x.ancestor_id),result.rows.map(x => x.descendant_id),result.rows.map(x => x.depth)]);
+    const version = await this.query<{ version: number }>('UPDATE foundation.tree_version SET version=version+1 WHERE singleton RETURNING version');
+    return version.rows[0]!.version;
   }
 }
