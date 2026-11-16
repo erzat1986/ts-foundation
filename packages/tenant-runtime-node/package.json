@@ -1,0 +1,22 @@
+{
+  "name": "@ts-foundation/tenant-runtime-node",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@ts-foundation/tenant-core": "0.0.0"
+  }
+}

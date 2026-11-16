@@ -9,6 +9,9 @@
     },
     {
       "path": "packages/tenant-postgres"
+    },
+    {
+      "path": "packages/tenant-runtime-node"
     }
   ]
 }

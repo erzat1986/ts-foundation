@@ -14,15 +14,15 @@
     "build": "tsc -b",
     "typecheck": "tsc -b && tsc -p tsconfig.tests.json --noEmit",
     "lint": "eslint packages tests scripts",
-    "test:contract": "tsx --test tests/contract/*.spec.ts",
-    "test:core": "tsx --test tests/core/*.spec.ts",
+    "test:contract": "node scripts/test-ts.mjs contract",
+    "test:core": "node scripts/test-ts.mjs core",
     "test:pack": "npm run build && tsx --test tests/pack/*.spec.ts",
     "test:pg": "node scripts/test-pg.mjs",
     "test:http": "node scripts/test-stage.mjs http",
-    "test:workflow": "node scripts/test-stage.mjs workflow",
+    "test:workflow": "node scripts/test-ts.mjs workflow",
     "test:e2e": "node scripts/test-stage.mjs e2e",
     "gate": "npm run gate:foundation && npm run test:http && npm run test:workflow && npm run test:e2e",
-    "gate:foundation": "npm run typecheck && npm run lint && npm run test:contract && npm run test:core && npm run test:pack && npm run test:pg"
+    "gate:foundation": "npm run typecheck && npm run lint && npm run test:contract && npm run test:core && npm run test:pack && npm run test:pg && npm run test:workflow"
   },
   "devDependencies": {
     "typescript": "5.9.3",
