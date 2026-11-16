@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,6 +7,7 @@ import { PgSecurityBarrier } from '../../packages/tenant-postgres/src/security-b
 import { createPgFixture } from './fixture.js';
 const fixture = await createPgFixture();
 after(() => fixture.close());
+await fixture.pool.query("INSERT INTO foundation.tenant(id,name,local_state,provisioning_state,isolation_mode,version) SELECT id,id,'ACTIVE','READY','SHARED',1 FROM unnest(ARRAY['A','B','C','D','E','F','G','H','I','J','K']) id");
 const factory = new TenantContextFactory({ async verify() { return { subjectId: 'subject', sessionRef: 'session', identityVersion: 1, verifiedAt: '2026-01-01T00:00:00Z' }; } }, { async assertCanSelect() {} });
 const actor = await factory.create('synthetic-test-identity', 'A');
 // 此文件只证明屏障原语；真正的grant/身份/路由资格由后续整合测试证明。
@@ -86,4 +88,78 @@ test('version conflicts retain a distinct durable CONFLICT marker', async () => 
   const conflict = () => Object.assign(new Error('VERSION_CONFLICT'), { code: 'VERSION_CONFLICT' });
   await assert.rejects(barrier.finish(actor, ticket.id, async () => { throw conflict(); }, async () => {}), /VERSION_CONFLICT/);
   assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_intent WHERE id=$1', [ticket.id])).rows[0].state, 'CONFLICT');
+});
+
+
+test('partial lock acquisition failure never returns a session lock to the pool', async () => {
+  for (const operation of ['acquire','prepare'] as const) {
+    const pool = new Pool({ ...fixture.pool.options, max: 1 });
+    pool.on('connect', client => {
+      client.query = new Proxy(client.query, { apply(target,self,args) {
+        if (typeof args[0] === 'string' && args[0].includes("set_config('lock_timeout','0'")) return Promise.reject(new Error('injected-lock-reset'));
+        return Reflect.apply(target,self,args);
+      } });
+    });
+    try {
+      const guarded = new PgSecurityBarrier(pool);
+      if (operation === 'acquire') await assert.rejects(guarded.acquire(actor, { targetTenantId: 'I', resource: 'reports', action: 'read' }, 'READ', async () => ({ ancestorIds: ['I'],grantIds: [],treeVersion: 1,routeVersion: null })), /injected-lock-reset/);
+      else await assert.rejects(guarded.prepare(actor, { kind: 'TENANT',targetId: 'I',expectedVersion: 1 }, async () => {}), /injected-lock-reset/);
+      assert.equal(pool.totalCount,0);
+    } finally { await pool.end(); }
+  }
+});
+test('permit registration and intent preparation have one database serialization point', async () => {
+  const orderedBarrier = new PgSecurityBarrier(fixture.pool, { lockTimeoutMs: 2000 });
+  let entered!: () => void; let continueCheck!: () => void; let prepared!: () => void;
+  const checking = new Promise<void>(resolve => { entered = resolve; });
+  const proceed = new Promise<void>(resolve => { continueCheck = resolve; });
+  const prepareEntered = new Promise<'entered'>(resolve => { prepared = () => resolve('entered'); });
+  const acquiring = orderedBarrier.acquire(actor, { targetTenantId: 'I',resource: 'reports',action: 'read' }, 'READ', async () => { entered(); await proceed; return { ancestorIds: ['I'],grantIds: [],treeVersion: 1,routeVersion: null }; });
+  await checking;
+  const preparing = orderedBarrier.prepare(actor, { kind: 'TENANT',targetId: 'I',expectedVersion: 1 }, async () => { prepared(); });
+  let stop = false;
+  const waiting = (async () => {
+    const deadline = Date.now()+1500;
+    while (!stop && Date.now()<deadline) {
+      const row = await fixture.pool.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=73003 AND objid=1 AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) LIMIT 1");
+      if (row.rowCount) return 'waiting';
+    }
+    return 'not-waiting';
+  })();
+  try {
+    const first = await Promise.race([prepareEntered,waiting]);
+    stop = true; await waiting;
+    assert.equal(first,'waiting');
+  } finally {
+    stop = true; continueCheck();
+    const lease = await acquiring; await preparing;
+    await lease.complete(); await lease.release();
+  }
+});
+test('unknown intent cannot report PENDING without an existing durable marker', async () => {
+  const lease = await barrier.acquire(actor, { targetTenantId: 'J',resource: 'reports',action: 'read' }, 'READ', async () => ({ ancestorIds: ['J'],grantIds: [],treeVersion: 1,routeVersion: null }));
+  try { await assert.rejects(barrier.finish(actor,randomUUID(),async () => {},async () => {}), /NOT_FOUND/); }
+  finally { await lease.complete(); await lease.release(); }
+});
+test('stale expected version is centrally rejected even if authorization allows the actor', async () => {
+  const ticket = await barrier.prepare(actor, { kind: 'TENANT',targetId: 'K',expectedVersion: 1 }, async () => {});
+  await fixture.pool.query("UPDATE foundation.tenant SET version=2 WHERE id='K'");
+  let changed = false;
+  await assert.rejects(barrier.finish(actor,ticket.id,async () => {},async () => { changed=true; }), /VERSION_CONFLICT/);
+  assert.equal(changed,false);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_intent WHERE id=$1',[ticket.id])).rows[0].state,'CONFLICT');
+});
+
+test('completed intent replay rechecks current authority without changing the completed state', async () => {
+  const ticket = await barrier.prepare(actor, { kind: 'TENANT',targetId: 'A',expectedVersion: 1 }, async () => {});
+  await barrier.finish(actor,ticket.id,async () => {},async () => {});
+  await assert.rejects(barrier.finish(actor,ticket.id,async () => { throw new Error('FORBIDDEN'); },async () => {}), /FORBIDDEN/);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_intent WHERE id=$1',[ticket.id])).rows[0].state,'COMPLETE');
+});
+test('transaction-bound query callbacks cannot escape their authorization or mutation phase', async () => {
+  let leaked: ((sql: string) => Promise<unknown>) | undefined;
+  const ticket = await barrier.prepare(actor, { kind: 'TENANT',targetId: 'A',expectedVersion: 1 }, async query => { leaked=query; });
+  await assert.rejects(() => leaked!('SELECT 1'), /TRANSACTION_CLOSED/);
+  await barrier.finish(actor,ticket.id,async () => {},async query => { leaked=query; });
+  await assert.rejects(() => leaked!('SELECT 1'), /TRANSACTION_CLOSED/);
 });
