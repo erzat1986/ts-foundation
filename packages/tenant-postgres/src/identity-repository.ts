@@ -1,20 +1,22 @@
-import type { AdministratorGrant, IdentityManagementRepository, Membership, VerifiedIdentity } from '@ts-foundation/tenant-core';
+import { TREE_LOCK } from './tree-lock.js';
+import type { AdministratorGrant, IdentityManagementRepository, Membership, VerifiedIdentity, IdentityRevalidator } from '@ts-foundation/tenant-core';
 import { TenantError } from '@ts-foundation/tenant-core';
 import type { TransactionQuery } from './tenant-repository.js';
 import { requireIdentity } from './identity-check.js';
 interface AdminRow { id: string; subject_id: string; scope_type: 'PLATFORM' | 'SUBTREE'; scope_tenant_id: string | null; actions: string[]; is_owner: boolean; state: 'ACTIVE' | 'REVOKED'; version: number; }
 const toGrant = (row: AdminRow): AdministratorGrant => ({ id: row.id, subjectId: row.subject_id, scope: row.scope_type === 'PLATFORM' ? { type: 'PLATFORM' } : { type: 'SUBTREE', tenantId: row.scope_tenant_id! }, actions: row.actions, isOwner: row.is_owner, state: row.state, version: row.version });
 export class PgIdentityRepository implements IdentityManagementRepository {
-  constructor(private readonly query: TransactionQuery) {}
-  async verifyIdentity(identity: VerifiedIdentity): Promise<void> { await requireIdentity(this.query,identity); }
+  constructor(private readonly query: TransactionQuery, private readonly revalidate?: IdentityRevalidator) {}
+  async verifyIdentity(identity: VerifiedIdentity): Promise<void> { if (this.revalidate) await this.revalidate(identity); else await requireIdentity(this.query,identity); }
   async disableSubject(subjectId: string): Promise<void> {
-    await this.query('SELECT pg_advisory_xact_lock(73001,1)');
+    await this.query('SELECT pg_advisory_xact_lock($1,$2)', [...TREE_LOCK]);
     const own = await this.query("SELECT 1 FROM foundation.administrator WHERE subject_id=$1 AND is_owner AND state='ACTIVE' LIMIT 1", [subjectId]);
     if (own.rowCount) {
       const others = await this.query("SELECT 1 FROM foundation.administrator a JOIN foundation.identity_subject i ON i.id=a.subject_id WHERE a.subject_id<>$1 AND a.is_owner AND a.state='ACTIVE' AND i.enabled LIMIT 1", [subjectId]);
       if (!others.rowCount) throw new TenantError('LAST_PLATFORM_OWNER');
     }
-    await this.query('UPDATE foundation.identity_subject SET enabled=false,session_version=session_version+1 WHERE id=$1', [subjectId]);
+    const updated = await this.query('UPDATE foundation.identity_subject SET enabled=false,session_version=session_version+1 WHERE id=$1', [subjectId]);
+    if (updated.rowCount !== 1) throw new TenantError('NOT_FOUND');
   }
   async claimBootstrap(subjectId: string): Promise<void> {
     const result = await this.query('INSERT INTO foundation.bootstrap(singleton,subject_id) VALUES(true,$1) ON CONFLICT DO NOTHING RETURNING singleton', [subjectId]);
@@ -40,7 +42,7 @@ export class PgIdentityRepository implements IdentityManagementRepository {
     return result.rows[0] ? toGrant(result.rows[0]) : null;
   }
   async revokeAdministrator(id: string): Promise<AdministratorGrant> {
-    await this.query('SELECT pg_advisory_xact_lock(73001,1)');
+    await this.query('SELECT pg_advisory_xact_lock($1,$2)', [...TREE_LOCK]);
     const grant = await this.getAdministrator(id);
     if (!grant || grant.state !== 'ACTIVE') throw new TenantError('NOT_FOUND');
     if (grant.isOwner) {

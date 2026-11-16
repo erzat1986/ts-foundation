@@ -2,8 +2,7 @@ import { TenantError } from '@ts-foundation/tenant-core';
 import type { Tenant, TenantRepository } from '@ts-foundation/tenant-core';
 import type { QueryResult, QueryResultRow } from 'pg';
 export type TransactionQuery = <R extends QueryResultRow = QueryResultRow>(sql: string, values?: unknown[]) => Promise<QueryResult<R>>;
-// 此键保留给当前数据库foundation控制面树；调用者不能传入自定义锁键。
-const TREE_LOCK = [73001, 1] as const;
+import { TREE_LOCK } from './tree-lock.js';
 const columns = 'id, parent_id AS "parentId", name, local_state AS "localState", provisioning_state AS "provisioningState", isolation_mode AS "isolationMode", version';
 export class PgTenantRepository implements TenantRepository {
   constructor(private readonly query: TransactionQuery) {}

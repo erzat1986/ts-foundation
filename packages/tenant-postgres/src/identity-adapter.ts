@@ -24,6 +24,12 @@ export class PgSessionIdentityAdapter implements IdentityAdapter {
     if (!identity) throw new TenantError('UNAUTHENTICATED');
     return identity;
   }
+  // 由宿主维护任务周期调用；每批有界，过期记录不参与认证。
+  async pruneExpiredSessions(limit = 1000): Promise<number> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new TenantError('INVALID_INPUT');
+    const deleted = await this.pool.query('WITH expired AS (SELECT id FROM foundation.identity_session WHERE expires_at<=clock_timestamp() ORDER BY expires_at,id LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE FROM foundation.identity_session s USING expired e WHERE s.id=e.id', [limit]);
+    return deleted.rowCount ?? 0;
+  }
   async disableSubject(subjectId: string): Promise<void> {
     await new PgUnitOfWork(this.pool).transaction(tx => tx.identities.disableSubject(subjectId));
   }

@@ -1,3 +1,4 @@
+import { Pool } from 'pg';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { BootstrapService, MembershipService, AdministratorService } from '../../packages/tenant-core/src/index.js';
@@ -12,8 +13,8 @@ let seq = 0;
 const id = () => `auth-${++seq}`;
 const clock = { now: () => new Date().toISOString() };
 const bootstrap = new BootstrapService(uow, id, clock);
-const members = new MembershipService(uow, policy, id, clock);
-const admins = new AdministratorService(uow, policy, id, clock);
+const members = new MembershipService(uow, id, clock);
+const admins = new AdministratorService(uow, id, clock);
 
 async function identity(subjectId: string) {
   await sessions.registerSubject(subjectId);
@@ -84,4 +85,52 @@ test('disabling the final effective owner is rejected; a disabled duplicate owne
   await sessions.disableSubject(disabled.verified.subjectId);
   await admins.grantAdministrator(owner, { subjectId: disabled.verified.subjectId, scope: { type: 'PLATFORM' }, actions: ['*'], isOwner: true });
   await assert.rejects(sessions.disableSubject(owner.subjectId), /LAST_PLATFORM_OWNER/);
+});
+
+test('external identity providers can revalidate without creating local sessions', async () => {
+  const identity = { subjectId: 'external-subject', sessionRef: 'external-session', identityVersion: 7, verifiedAt: '2026-01-01T00:00:00Z' };
+  await sessions.registerSubject(identity.subjectId);
+  let active = true;
+  const revalidate = async (candidate: typeof identity) => {
+    if (!active || candidate.subjectId !== identity.subjectId || candidate.sessionRef !== identity.sessionRef || candidate.identityVersion !== identity.identityVersion) throw new Error('UNAUTHENTICATED');
+  };
+  const externalMembers = new MembershipService(new PgUnitOfWork(fixture.pool, revalidate), id, clock);
+  assert.deepEqual(await externalMembers.listOwnMemberships(identity), []);
+  assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.identity_session WHERE subject_id=$1', [identity.subjectId])).rows[0].n, 0);
+  active = false;
+  await assert.rejects(externalMembers.listOwnMemberships(identity), /UNAUTHENTICATED/);
+});
+
+
+test('owner revocation requires an owner-specific capability', async () => {
+  const owner = await ownerContext();
+  const another = await identity('another-owner');
+  const grant = await admins.grantAdministrator(owner, { subjectId: another.verified.subjectId, scope: { type: 'PLATFORM' }, actions: ['*'], isOwner: true });
+  const revoker = await identity('limited-revoker');
+  await admins.grantAdministrator(owner, { subjectId: revoker.verified.subjectId, scope: { type: 'PLATFORM' }, actions: ['administrator:revoke'], isOwner: false });
+  await assert.rejects(admins.revokeAdministrator({ ...revoker.verified, selectedTenantId: rootId }, grant.id), /FORBIDDEN/);
+});
+test('invalid administrator scope and duplicated action sets fail in the core contract', async () => {
+  const owner = await ownerContext();
+  for (const command of [
+    { subjectId: owner.subjectId, scope: { type: 'SUBTREE' as const, tenantId: '' }, actions: ['tenant:read'], isOwner: false },
+    { subjectId: owner.subjectId, scope: { type: 'PLATFORM' as const }, actions: ['tenant:read','tenant:read'], isOwner: false },
+  ]) await assert.rejects(admins.grantAdministrator(owner, command), (e: unknown) => e instanceof Error && 'code' in e && e.code === 'INVALID_INPUT');
+});
+test('membership administration succeeds with a one-connection pool', async () => {
+  const owner = await ownerContext();
+  const limited = new Pool({ ...fixture.pool.options, max: 1, connectionTimeoutMillis: 250 });
+  try {
+    const service = new MembershipService(new PgUnitOfWork(limited), id, clock);
+    await service.addMember(owner, rootId, first.verified.subjectId);
+  } finally { await limited.end(); }
+});
+test('unknown identity disable is not reported as a successful change', async () => {
+  await assert.rejects(sessions.disableSubject('nonexistent-subject'), /NOT_FOUND/);
+});
+test('expired session cleanup is bounded and preserves active sessions', async () => {
+  const owner = await ownerContext();
+  assert.equal(await sessions.pruneExpiredSessions(1), 1);
+  await sessions.verify(owner.subjectId === first.verified.subjectId ? first.token : second.token);
+  await assert.rejects(sessions.pruneExpiredSessions(0), /INVALID_INPUT/);
 });
