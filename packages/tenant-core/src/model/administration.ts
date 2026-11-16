@@ -7,7 +7,9 @@ export interface AdministratorGrant {
 export interface Membership { readonly tenantId: string; readonly subjectId: string; readonly state: 'ACTIVE' | 'REVOKED'; readonly version: number; }
 export interface IdentityManagementRepository {
   verifyIdentity(identity: VerifiedIdentity): Promise<void>;
-  disableSubject(subjectId: string): Promise<void>;
+  getEnabledSubjectVersion(subjectId: string): Promise<number>;
+  assertCanDisableSubject(subjectId: string): Promise<void>;
+  disableSubject(subjectId: string, expectedVersion: number): Promise<number>;
   claimBootstrap(subjectId: string): Promise<void>;
   addMember(tenantId: string, subjectId: string): Promise<Membership>;
   assertMembershipNotPending(tenantId: string, subjectId: string): Promise<void>;

@@ -2,7 +2,7 @@ import type { IdentityManagementRepository, ManagementPolicy } from '../model/ad
 import type { Tenant } from '../model/tenant.js';
 import type { BusinessScope, PermitKind, TenantContext, VerifiedIdentity } from '../model/identity.js';
 import type { JsonValue } from '../model/config.js';
-import type { MembershipSecurityTarget, SecurityChangeResult } from '../model/security-change.js';
+import type { SecurityChangeTarget, SecurityChangeResult } from '../model/security-change.js';
 
 export interface Clock { now(): string; }
 export interface IdentityAdapter { verify(credential: unknown): Promise<VerifiedIdentity>; }
@@ -44,12 +44,12 @@ export interface UnitOfWork {
   transaction<T>(work: (scope: TransactionScope) => Promise<T>): Promise<T>;
 }
 export interface SecurityChangeCoordinator {
-  run<T>(actor: TenantContext, target: MembershipSecurityTarget,
-    authorize: (tx: TransactionScope, target: MembershipSecurityTarget) => Promise<void>,
-    mutate: (tx: TransactionScope, target: MembershipSecurityTarget) => Promise<T>): Promise<SecurityChangeResult<T>>;
-  resume<T>(actor: TenantContext, intentId: string,
-    authorize: (tx: TransactionScope, target: MembershipSecurityTarget) => Promise<void>,
-    mutate: (tx: TransactionScope, target: MembershipSecurityTarget) => Promise<T>): Promise<SecurityChangeResult<T>>;
+  run<Target extends SecurityChangeTarget, T>(actor: TenantContext, target: Target,
+    authorize: (tx: TransactionScope, target: Target) => Promise<void>,
+    mutate: (tx: TransactionScope, target: Target) => Promise<T>): Promise<SecurityChangeResult<T>>;
+  resume<Target extends SecurityChangeTarget, T>(actor: TenantContext, intentId: string, kind: Target['kind'],
+    authorize: (tx: TransactionScope, target: Target) => Promise<void>,
+    mutate: (tx: TransactionScope, target: Target) => Promise<T>): Promise<SecurityChangeResult<T>>;
 }
 export interface AuthorizationPort {
   checkManagement(actor: TenantContext, targetTenantId: string, action: string): Promise<void>;

@@ -3,7 +3,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { BootstrapService, AdministratorService } from '../../packages/tenant-core/src/index.js';
 import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
-import { PgUnitOfWork, PgSessionIdentityAdapter, PgManagementPolicy, PgMembershipService } from '../../packages/tenant-postgres/src/index.js';
+import { PgUnitOfWork, PgSessionIdentityAdapter, PgManagementPolicy, PgMembershipService, PgIdentityAdministrationService } from '../../packages/tenant-postgres/src/index.js';
 import { createPgFixture } from './fixture.js';
 const fixture = await createPgFixture();
 after(() => fixture.close());
@@ -16,6 +16,7 @@ const clock = { now: () => new Date().toISOString() };
 const bootstrap = new BootstrapService(uow, id, clock);
 const members = new PgMembershipService(fixture.pool);
 const admins = new AdministratorService(uow, id, clock);
+const identityAdministration = new PgIdentityAdministrationService(fixture.pool);
 
 async function identity(subjectId: string) {
   await sessions.registerSubject(subjectId);
@@ -76,17 +77,17 @@ test('session verification rejects forged tokens, expiry and disabled subjects; 
   await fixture.pool.query("UPDATE foundation.identity_session SET expires_at=clock_timestamp()-interval '1 second' WHERE subject_id=$1", [subject.verified.subjectId]);
   await assert.rejects(sessions.verify(subject.token), /UNAUTHENTICATED/);
   const disabled = await identity('disabled-user');
-  await sessions.disableSubject(disabled.verified.subjectId);
+  await identityAdministration.disableSubject(await ownerContext(), disabled.verified.subjectId);
   await assert.rejects(sessions.verify(disabled.token), /UNAUTHENTICATED/);
 });
 
 test('disabling the final effective owner is rejected; a disabled duplicate owner is not counted', async () => {
   const owner = await ownerContext();
-  await assert.rejects(sessions.disableSubject(owner.subjectId), /LAST_PLATFORM_OWNER/);
+  await assert.rejects(identityAdministration.disableSubject(owner, owner.subjectId), /LAST_PLATFORM_OWNER/);
   const disabled = await identity('inactive-owner');
-  await sessions.disableSubject(disabled.verified.subjectId);
+  await identityAdministration.disableSubject(owner, disabled.verified.subjectId);
   await admins.grantAdministrator(owner, { subjectId: disabled.verified.subjectId, scope: { type: 'PLATFORM' }, actions: ['*'], isOwner: true });
-  await assert.rejects(sessions.disableSubject(owner.subjectId), /LAST_PLATFORM_OWNER/);
+  await assert.rejects(identityAdministration.disableSubject(owner, owner.subjectId), /LAST_PLATFORM_OWNER/);
 });
 
 test('external identity providers can revalidate without creating local sessions', async () => {
@@ -128,7 +129,7 @@ test('membership administration succeeds with a one-connection pool', async () =
   } finally { await limited.end(); }
 });
 test('unknown identity disable is not reported as a successful change', async () => {
-  await assert.rejects(sessions.disableSubject('nonexistent-subject'), /NOT_FOUND/);
+  await assert.rejects(identityAdministration.disableSubject(await ownerContext(), 'nonexistent-subject'), /NOT_FOUND/);
 });
 test('expired session cleanup is bounded and preserves active sessions', async () => {
   const owner = await ownerContext();

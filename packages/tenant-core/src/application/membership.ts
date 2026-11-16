@@ -25,7 +25,7 @@ export class MembershipService {
     });
     if (!member) throw new TenantError('NOT_FOUND');
     const target: MembershipSecurityTarget = { kind: 'MEMBERSHIP', targetId: tenantId, subjectId, expectedVersion: member.version };
-    return this.securityChanges.run(actor, target,
+    return this.securityChanges.run<MembershipSecurityTarget, Membership>(actor, target,
       (tx, intent) => this.authorizeRemoval(tx, actor, intent),
       async (tx, intent) => {
         const removed = await tx.identities.removeMember(intent.targetId, intent.subjectId, intent.expectedVersion);
@@ -34,7 +34,7 @@ export class MembershipService {
       });
   }
   async resumeRemoveMember(actor: TenantContext, intentId: string): Promise<SecurityChangeResult<Membership>> {
-    return this.securityChanges.resume(actor, intentId,
+    return this.securityChanges.resume<MembershipSecurityTarget, Membership>(actor, intentId, 'MEMBERSHIP',
       (tx, intent) => this.authorizeRemoval(tx, actor, intent),
       async (tx, intent) => {
         const removed = await tx.identities.removeMember(intent.targetId, intent.subjectId, intent.expectedVersion);

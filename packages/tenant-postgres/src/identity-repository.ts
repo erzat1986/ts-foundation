@@ -8,15 +8,23 @@ const toGrant = (row: AdminRow): AdministratorGrant => ({ id: row.id, subjectId:
 export class PgIdentityRepository implements IdentityManagementRepository {
   constructor(private readonly query: TransactionQuery, private readonly revalidate?: IdentityRevalidator) {}
   async verifyIdentity(identity: VerifiedIdentity): Promise<void> { if (this.revalidate) await this.revalidate(identity); else await requireIdentity(this.query,identity); }
-  async disableSubject(subjectId: string): Promise<void> {
-    await this.query('SELECT pg_advisory_xact_lock($1,$2)', [...TREE_LOCK]);
+  async getEnabledSubjectVersion(subjectId: string): Promise<number> {
+    const result = await this.query<{ session_version: number }>('SELECT session_version FROM foundation.identity_subject WHERE id=$1 AND enabled', [subjectId]);
+    if (!result.rows[0]) throw new TenantError('NOT_FOUND');
+    return result.rows[0].session_version;
+  }
+  async assertCanDisableSubject(subjectId: string): Promise<void> {
     const own = await this.query("SELECT 1 FROM foundation.administrator WHERE subject_id=$1 AND is_owner AND state='ACTIVE' LIMIT 1", [subjectId]);
-    if (own.rowCount) {
-      const others = await this.query("SELECT 1 FROM foundation.administrator a JOIN foundation.identity_subject i ON i.id=a.subject_id WHERE a.subject_id<>$1 AND a.is_owner AND a.state='ACTIVE' AND i.enabled LIMIT 1", [subjectId]);
-      if (!others.rowCount) throw new TenantError('LAST_PLATFORM_OWNER');
-    }
-    const updated = await this.query('UPDATE foundation.identity_subject SET enabled=false,session_version=session_version+1 WHERE id=$1', [subjectId]);
-    if (updated.rowCount !== 1) throw new TenantError('NOT_FOUND');
+    if (!own.rowCount) return;
+    const others = await this.query("SELECT 1 FROM foundation.administrator a JOIN foundation.identity_subject i ON i.id=a.subject_id WHERE a.subject_id<>$1 AND a.is_owner AND a.state='ACTIVE' AND i.enabled AND NOT EXISTS (SELECT 1 FROM foundation.security_intent si WHERE si.kind='SUBJECT' AND si.target_id=a.subject_id AND si.state NOT IN ('COMPLETE','CANCELLED')) LIMIT 1", [subjectId]);
+    if (!others.rowCount) throw new TenantError('LAST_PLATFORM_OWNER');
+  }
+  async disableSubject(subjectId: string, expectedVersion: number): Promise<number> {
+    await this.query('SELECT pg_advisory_xact_lock($1,$2)', [...TREE_LOCK]);
+    await this.assertCanDisableSubject(subjectId);
+    const updated = await this.query<{ session_version: number }>('UPDATE foundation.identity_subject SET enabled=false,session_version=session_version+1 WHERE id=$1 AND enabled AND session_version=$2 RETURNING session_version', [subjectId,expectedVersion]);
+    if (!updated.rows[0]) throw new TenantError('VERSION_CONFLICT');
+    return updated.rows[0].session_version;
   }
   async claimBootstrap(subjectId: string): Promise<void> {
     const result = await this.query('INSERT INTO foundation.bootstrap(singleton,subject_id) VALUES(true,$1) ON CONFLICT DO NOTHING RETURNING singleton', [subjectId]);

@@ -16,6 +16,7 @@ type AuthorizeChange = (query: TransactionQuery, target: SecurityTarget) => Prom
 interface IntentRow { id: string; kind: SecurityTarget['kind']; target_id: string; subject_id: string | null; expected_version: number; actor_subject_id: string; actor_session_ref: string; state: string; }
 const isVersionConflict = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === 'VERSION_CONFLICT';
 const isLockTimeout = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === '55P03';
+const isLastPlatformOwner = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === 'LAST_PLATFORM_OWNER';
 
 // 屏障原语本身不代替身份、grant、路由判定；调用方须提供事务内的资格校验。
 export class PgSecurityBarrier {
@@ -53,7 +54,7 @@ export class PgSecurityBarrier {
   private async assertVersion(query: TransactionQuery, target: SecurityTarget): Promise<void> {
     const statements: Record<SecurityTarget['kind'],string> = {
       TENANT: 'SELECT version FROM foundation.tenant WHERE id=$1',
-      SUBJECT: 'SELECT session_version AS version FROM foundation.identity_subject WHERE id=$1',
+      SUBJECT: 'SELECT session_version AS version FROM foundation.identity_subject WHERE id=$1 AND enabled',
       SESSION: 'SELECT session_version AS version FROM foundation.identity_session WHERE id::text=$1',
       GRANT: 'SELECT version FROM foundation.access_grant WHERE id=$1',
       MEMBERSHIP: 'SELECT version FROM foundation.membership WHERE tenant_id=$1 AND subject_id=$2',
@@ -180,7 +181,8 @@ export class PgSecurityBarrier {
       try { await this.withQuery(client,query => authorize(query,target)); }
       catch (error) {
         await client.query('ROLLBACK'); transaction = false;
-        await client.query("UPDATE foundation.security_intent SET state=$2 WHERE id=$1 AND state NOT IN ('COMPLETE','CANCELLED')",[intentId,isVersionConflict(error) ? 'CONFLICT' : 'BLOCKED_AUTH']);
+        const state = isVersionConflict(error) ? 'CONFLICT' : isLastPlatformOwner(error) ? 'CANCELLED' : 'BLOCKED_AUTH';
+        await client.query("UPDATE foundation.security_intent SET state=$2 WHERE id=$1 AND state NOT IN ('COMPLETE','CANCELLED')",[intentId,state]);
         failureRecorded = true;
         throw error;
       }
@@ -197,7 +199,8 @@ export class PgSecurityBarrier {
       return 'COMPLETE';
     } catch (error) {
       if (transaction && !broken) { try { await client.query('ROLLBACK'); transaction = false; } catch { broken = true; } }
-      if (!failureRecorded && !broken && (isVersionConflict(error) || (checkingTargetVersion && typeof error === 'object' && error !== null && 'code' in error && error.code === 'NOT_FOUND'))) await client.query("UPDATE foundation.security_intent SET state='CONFLICT' WHERE id=$1 AND state NOT IN ('COMPLETE','CANCELLED')",[intentId]);
+      if (!failureRecorded && !broken && isLastPlatformOwner(error)) await client.query("UPDATE foundation.security_intent SET state='CANCELLED' WHERE id=$1 AND state NOT IN ('COMPLETE','CANCELLED')",[intentId]);
+      else if (!failureRecorded && !broken && (isVersionConflict(error) || (checkingTargetVersion && typeof error === 'object' && error !== null && 'code' in error && error.code === 'NOT_FOUND'))) await client.query("UPDATE foundation.security_intent SET state='CONFLICT' WHERE id=$1 AND state NOT IN ('COMPLETE','CANCELLED')",[intentId]);
       throw error;
     } finally {
       try { if (locked && !broken && !this.tainted.has(client)) await this.unlock(client,false); else if (!broken && !this.tainted.has(client)) await client.query("SELECT set_config('lock_timeout','0',false)"); } catch { broken = true; }

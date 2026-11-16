@@ -2,7 +2,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Pool } from 'pg';
 import type { IdentityAdapter, VerifiedIdentity } from '@ts-foundation/tenant-core';
 import { TenantError } from '@ts-foundation/tenant-core';
-import { PgUnitOfWork } from './uow.js';
 export class PgSessionIdentityAdapter implements IdentityAdapter {
   constructor(private readonly pool: Pool) {}
   // 宿主在可信身份认证成功后使用；这些方法不直接暴露为HTTP注册/登录端点。
@@ -29,8 +28,5 @@ export class PgSessionIdentityAdapter implements IdentityAdapter {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new TenantError('INVALID_INPUT');
     const deleted = await this.pool.query('WITH expired AS (SELECT id FROM foundation.identity_session WHERE expires_at<=clock_timestamp() ORDER BY expires_at,id LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE FROM foundation.identity_session s USING expired e WHERE s.id=e.id', [limit]);
     return deleted.rowCount ?? 0;
-  }
-  async disableSubject(subjectId: string): Promise<void> {
-    await new PgUnitOfWork(this.pool).transaction(tx => tx.identities.disableSubject(subjectId));
   }
 }
