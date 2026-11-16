@@ -44,6 +44,7 @@ export class PgSecurityChangeCoordinator implements SecurityChangeCoordinator {
     }
     if (target.kind === 'SUBJECT') return { kind: target.kind, targetId: target.targetId, expectedVersion: target.expectedVersion } as Target;
     if (target.kind === 'SESSION') return { kind: target.kind, targetId: target.targetId, expectedVersion: target.expectedVersion } as Target;
+    if (target.kind === 'GRANT') return { kind: target.kind, targetId: target.targetId, expectedVersion: target.expectedVersion } as Target;
     throw new TenantError('INVALID_INPUT');
   }
 

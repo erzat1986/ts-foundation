@@ -19,6 +19,13 @@ test('PostgreSQL membership revocation exposes a fixed facade, not caller-contro
   assert.equal('PgSecurityChangeCoordinator' in postgres, false);
 });
 
+test('business grant revocation exposes a fixed actor-authorized facade', () => {
+  assert.equal(typeof postgres.PgAccessGrantAdministrationService, 'function');
+  assert.equal(typeof postgres.PgAccessGrantAdministrationService.prototype.revokeGrant, 'function');
+  assert.equal(typeof postgres.PgAccessGrantAdministrationService.prototype.resumeRevokeGrant, 'function');
+  assert.equal('PgSecurityChangeCoordinator' in postgres, false);
+});
+
 test('subject disable is exposed only through an actor-authorized facade', () => {
   assert.equal('disableSubject' in postgres.PgSessionIdentityAdapter.prototype, false);
   assert.equal(typeof postgres.PgIdentityAdministrationService, 'function');

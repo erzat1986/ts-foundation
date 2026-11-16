@@ -17,7 +17,13 @@ export interface SessionSecurityTarget {
   readonly expectedVersion: number;
 }
 
-export type SecurityChangeTarget = MembershipSecurityTarget | SubjectSecurityTarget | SessionSecurityTarget;
+export interface GrantSecurityTarget {
+  readonly kind: 'GRANT';
+  readonly targetId: string;
+  readonly expectedVersion: number;
+}
+
+export type SecurityChangeTarget = MembershipSecurityTarget | SubjectSecurityTarget | SessionSecurityTarget | GrantSecurityTarget;
 
 export interface SecurityChangeResult<T> {
   readonly intentId: string;
