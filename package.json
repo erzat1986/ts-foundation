@@ -22,7 +22,9 @@
     "test:workflow": "node scripts/test-ts.mjs workflow",
     "test:e2e": "node scripts/test-stage.mjs e2e",
     "gate": "npm run gate:foundation && npm run test:http && npm run test:workflow && npm run test:e2e",
-    "gate:foundation": "npm run typecheck && npm run lint && npm run test:contract && npm run test:core && npm run test:pack && npm run test:pg && npm run test:workflow"
+    "gate:foundation": "npm run typecheck && npm run lint && npm run test:contract && npm run test:core && npm run test:pack && npm run test:pg && npm run test:workflow",
+    "pretest:pg": "npm run build",
+    "pretest:workflow": "npm run build"
   },
   "devDependencies": {
     "typescript": "5.9.3",

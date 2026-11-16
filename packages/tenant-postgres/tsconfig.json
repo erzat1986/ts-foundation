@@ -13,6 +13,9 @@
   "references": [
     {
       "path": "../tenant-core"
+    },
+    {
+      "path": "../tenant-runtime-node"
     }
   ]
 }

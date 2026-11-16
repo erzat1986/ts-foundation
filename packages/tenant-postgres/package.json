@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@ts-foundation/tenant-core": "0.0.0",
-    "pg": "8.23.1"
+    "pg": "8.23.1",
+    "@ts-foundation/tenant-runtime-node": "0.0.0"
   }
 }
