@@ -1,3 +1,4 @@
+import type { IdentityManagementRepository } from '../model/administration.js';
 import type { Tenant } from '../model/tenant.js';
 import type { BusinessScope, PermitKind, TenantContext, VerifiedIdentity } from '../model/identity.js';
 import type { JsonValue } from '../model/config.js';
@@ -32,6 +33,7 @@ export interface OutboxEntry {
   readonly occurredAt: string;
 }
 export interface TransactionScope {
+  readonly identities: IdentityManagementRepository;
   readonly tenants: TenantRepository;
   appendAudit(entry: AuditEntry): Promise<void>;
   appendOutbox(entry: OutboxEntry): Promise<void>;

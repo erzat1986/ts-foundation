@@ -1,3 +1,4 @@
+import { PgIdentityRepository } from './identity-repository.js';
 import { TenantError } from '@ts-foundation/tenant-core';
 import type { TransactionScope, UnitOfWork } from '@ts-foundation/tenant-core';
 import type { Pool } from 'pg';
@@ -17,6 +18,7 @@ export class PgUnitOfWork implements UnitOfWork {
       await client.query('BEGIN');
       const result = await work({
         tenants: new PgTenantRepository(query),
+        identities: new PgIdentityRepository(query),
         appendAudit: async e => { await query('INSERT INTO foundation.audit(event_id,aggregate_id,aggregate_version,actor_id,action,request_id,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7)', [e.eventId,e.aggregateId,e.aggregateVersion,e.actorId,e.action,e.requestId,e.occurredAt]); },
         appendOutbox: async e => { await query('INSERT INTO foundation.outbox(event_id,aggregate_id,aggregate_version,type,payload,occurred_at) VALUES($1,$2,$3,$4,$5,$6)', [e.eventId,e.aggregateId,e.aggregateVersion,e.type,JSON.stringify(e.payload),e.occurredAt]); },
       });

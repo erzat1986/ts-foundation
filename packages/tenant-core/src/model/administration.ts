@@ -1,0 +1,22 @@
+import type { VerifiedIdentity, TenantContext } from './identity.js';
+export type AdministratorScope = { readonly type: 'PLATFORM' } | { readonly type: 'SUBTREE'; readonly tenantId: string };
+export interface AdministratorGrant {
+  readonly id: string; readonly subjectId: string; readonly scope: AdministratorScope;
+  readonly actions: readonly string[]; readonly isOwner: boolean; readonly state: 'ACTIVE' | 'REVOKED'; readonly version: number;
+}
+export interface Membership { readonly tenantId: string; readonly subjectId: string; readonly state: 'ACTIVE' | 'REVOKED'; readonly version: number; }
+export interface IdentityManagementRepository {
+  verifyIdentity(identity: VerifiedIdentity): Promise<void>;
+  disableSubject(subjectId: string): Promise<void>;
+  claimBootstrap(subjectId: string): Promise<void>;
+  addMember(tenantId: string, subjectId: string): Promise<Membership>;
+  removeMember(tenantId: string, subjectId: string): Promise<Membership>;
+  listMemberships(subjectId: string): Promise<readonly Membership[]>;
+  grantAdministrator(grant: AdministratorGrant): Promise<void>;
+  getAdministrator(id: string): Promise<AdministratorGrant | null>;
+  revokeAdministrator(id: string): Promise<AdministratorGrant>;
+}
+export interface ManagementPolicy {
+  checkManagement(actor: TenantContext, target: string, action: string): Promise<void>;
+  checkPlatform(actor: TenantContext, action: string): Promise<void>;
+}
