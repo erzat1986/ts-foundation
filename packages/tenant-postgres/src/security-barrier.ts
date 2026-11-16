@@ -7,7 +7,8 @@ import type { TransactionQuery } from './tenant-repository.js';
 const SAFETY_LOCK = [73002, 1] as const; // 单个foundation控制面schema对应一个installation。
 export interface PermitSnapshot { readonly ancestorIds: readonly string[]; readonly grantIds: readonly string[]; readonly treeVersion: number; readonly routeVersion: number | null; }
 export interface SecurityTarget { readonly kind: 'TENANT' | 'SUBJECT' | 'SESSION' | 'GRANT'; readonly targetId: string; readonly expectedVersion: number; }
-export interface EffectLease { readonly effectId: string; readonly signal: AbortSignal; complete(): Promise<void>; unknown(): Promise<void>; release(): Promise<void>; }
+export interface EffectReceipt { readonly providerId: string; readonly receiptReference: string; }
+export interface EffectLease { readonly effectId: string; readonly signal: AbortSignal; complete(receipt?: EffectReceipt): Promise<void>; fail(receipt: EffectReceipt): Promise<void>; unknown(receipt?: EffectReceipt): Promise<void>; release(): Promise<void>; }
 type AuthorizePermit = (query: TransactionQuery, blockedGrants: readonly string[]) => Promise<PermitSnapshot>;
 type AuthorizeChange = (query: TransactionQuery, target: SecurityTarget) => Promise<void>;
 interface IntentRow { id: string; kind: SecurityTarget['kind']; target_id: string; expected_version: number; actor_subject_id: string; actor_session_ref: string; state: string; }
@@ -62,8 +63,9 @@ export class PgSecurityBarrier {
     await client.query(shared ? 'SELECT pg_advisory_unlock_shared($1,$2)' : 'SELECT pg_advisory_unlock($1,$2)', [...SAFETY_LOCK]);
     await client.query("SELECT set_config('lock_timeout','0',false)");
   }
-  async acquire(actor: TenantContext, scope: BusinessScope, kind: PermitKind, authorize: AuthorizePermit): Promise<EffectLease> {
+  async acquire(actor: TenantContext, scope: BusinessScope, kind: PermitKind, authorize: AuthorizePermit, effectProviderId?: string): Promise<EffectLease> {
     assertTrustedContext(actor);
+    if ((kind === 'EFFECT') !== (effectProviderId !== undefined) || (effectProviderId !== undefined && (!/^[A-Za-z0-9._-]{1,64}$/.test(effectProviderId)))) throw new TenantError('INVALID_INPUT');
     const client = await this.pool.connect();
     const controller = new AbortController();
     let released = false; let locked = false; let registration = false; let terminal = false; let unknownOutcome = false;
@@ -82,19 +84,28 @@ export class PgSecurityBarrier {
       if (pending.rows.some(i => (i.kind === 'TENANT' && snapshot.ancestorIds.includes(i.target_id)) || (i.kind === 'SUBJECT' && i.target_id === actor.subjectId) || (i.kind === 'SESSION' && i.target_id === actor.sessionRef))) throw new TenantError('SECURITY_PENDING');
       const freeze = await client.query<{ mode: string }>('SELECT mode FROM foundation.security_freeze WHERE tenant_id=ANY($1::text[])', [snapshot.ancestorIds]);
       if (freeze.rows.some(f => f.mode === 'ALL_FROZEN' || kind !== 'READ')) throw new TenantError('TENANT_FROZEN');
-      await client.query('INSERT INTO foundation.security_effect(id,actor_subject_id,actor_session_ref,target_tenant_id,resource,action,kind,identity_version,tree_version,route_version,ancestor_ids,grant_ids,backend_pid,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,pg_backend_pid(),$13)', [effectId,actor.subjectId,actor.sessionRef,scope.targetTenantId,scope.resource,scope.action,kind,actor.identityVersion,snapshot.treeVersion,snapshot.routeVersion,snapshot.ancestorIds,snapshot.grantIds,'STARTED']);
+      await client.query('INSERT INTO foundation.security_effect(id,actor_subject_id,actor_session_ref,target_tenant_id,resource,action,kind,identity_version,tree_version,route_version,ancestor_ids,grant_ids,backend_pid,state,provider_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,pg_backend_pid(),$13,$14)', [effectId,actor.subjectId,actor.sessionRef,scope.targetTenantId,scope.resource,scope.action,kind,actor.identityVersion,snapshot.treeVersion,snapshot.routeVersion,snapshot.ancestorIds,snapshot.grantIds,'STARTED',effectProviderId ?? null]);
       await client.query('COMMIT'); registration = false;
       return {
         effectId, signal: controller.signal,
-        complete: async () => {
+        complete: async receipt => {
           if (controller.signal.aborted || unknownOutcome || released) throw new TenantError('UNKNOWN_EFFECT');
-          const done = await client.query("UPDATE foundation.security_effect SET state='SUCCEEDED' WHERE id=$1 AND state='STARTED'", [effectId]);
+          this.assertReceipt(kind, effectProviderId, receipt);
+          const done = await client.query("UPDATE foundation.security_effect SET state='SUCCEEDED',receipt_reference=$2 WHERE id=$1 AND state='STARTED' AND ($3::text IS NULL OR provider_id=$3)", [effectId,receipt?.receiptReference ?? null,receipt?.providerId ?? null]);
           if (done.rowCount !== 1) throw new TenantError('UNKNOWN_EFFECT');
           terminal = true;
         },
-        unknown: async () => {
-          const sql = "UPDATE foundation.security_effect SET state='UNKNOWN' WHERE id=$1 AND state='STARTED'";
-          if (released) await this.pool.query(sql,[effectId]); else await client.query(sql,[effectId]);
+        fail: async receipt => {
+          if (controller.signal.aborted || unknownOutcome || released) throw new TenantError('UNKNOWN_EFFECT');
+          this.assertReceipt(kind, effectProviderId, receipt);
+          const done = await client.query("UPDATE foundation.security_effect SET state='FAILED',receipt_reference=$2 WHERE id=$1 AND state='STARTED' AND provider_id=$3", [effectId,receipt.receiptReference,receipt.providerId]);
+          if (done.rowCount !== 1) throw new TenantError('UNKNOWN_EFFECT');
+          terminal = true;
+        },
+        unknown: async receipt => {
+          if (receipt) this.assertReceipt(kind, effectProviderId, receipt);
+          const sql = "UPDATE foundation.security_effect SET state='UNKNOWN',receipt_reference=COALESCE($2,receipt_reference) WHERE id=$1 AND state='STARTED'";
+          if (released) await this.pool.query(sql,[effectId,receipt?.receiptReference ?? null]); else await client.query(sql,[effectId,receipt?.receiptReference ?? null]);
           unknownOutcome = true; terminal = true;
         },
         release: async () => {
@@ -113,6 +124,13 @@ export class PgSecurityBarrier {
       finally { client.removeListener('error',onError); releaseClient(this.tainted.has(client)); }
       throw error;
     }
+  }
+  private assertReceipt(kind: PermitKind, providerId: string | undefined, receipt: EffectReceipt | undefined): void {
+    if (kind !== 'EFFECT') {
+      if (receipt) throw new TenantError('INVALID_INPUT');
+      return;
+    }
+    if (!receipt || receipt.providerId !== providerId || !receipt.receiptReference || receipt.receiptReference.length > 512) throw new TenantError('INVALID_INPUT');
   }
   async prepare(actor: TenantContext, target: SecurityTarget, authorize: AuthorizeChange): Promise<{ id: string }> {
     assertTrustedContext(actor);

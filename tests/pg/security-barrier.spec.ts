@@ -28,7 +28,7 @@ test('pending security intent is committed before timeout and blocks new permits
 });
 
 test('unknown effects prevent successful revocation even after the old session lock is released', async () => {
-  const lease = await barrier.acquire(actor, { targetTenantId: 'B', resource: 'reports', action: 'write' }, 'EFFECT', async () => ({ ancestorIds: ['B'], grantIds: ['grant-2'], treeVersion: 1, routeVersion: null }));
+  const lease = await barrier.acquire(actor, { targetTenantId: 'B', resource: 'reports', action: 'write' }, 'EFFECT', async () => ({ ancestorIds: ['B'], grantIds: ['grant-2'], treeVersion: 1, routeVersion: null }), 'test-provider');
   await lease.unknown(); await lease.release();
   const ticket = await barrier.prepare(actor, { kind: 'TENANT', targetId: 'B', expectedVersion: 1 }, async () => {});
   assert.equal(await barrier.finish(actor, ticket.id, async () => {}, async () => {}), 'PENDING');
@@ -52,7 +52,7 @@ test('WRITE_FROZEN permits reads only, while ALL_FROZEN also blocks reads', asyn
   const check = async () => ({ ancestorIds: ['D'], grantIds: [], treeVersion: 1, routeVersion: null });
   await fixture.pool.query("INSERT INTO foundation.security_freeze(tenant_id,mode) VALUES('D','WRITE_FROZEN')");
   const read = await barrier.acquire(actor, scope, 'READ', check); await read.complete(); await read.release();
-  for (const kind of ['WRITE','EFFECT'] as const) await assert.rejects(barrier.acquire(actor, scope, kind, check), /TENANT_FROZEN/);
+  for (const kind of ['WRITE','EFFECT'] as const) await assert.rejects(barrier.acquire(actor, scope, kind, check, kind === 'EFFECT' ? 'test-provider' : undefined), /TENANT_FROZEN/);
   await fixture.pool.query("UPDATE foundation.security_freeze SET mode='ALL_FROZEN' WHERE tenant_id='D'");
   await assert.rejects(barrier.acquire(actor, scope, 'READ', check), /TENANT_FROZEN/);
 });

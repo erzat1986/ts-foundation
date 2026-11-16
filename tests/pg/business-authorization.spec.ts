@@ -47,11 +47,14 @@ test('PostgreSQL permit uses current identity, effective ancestors, exact action
   });
   assert.equal(result, 'business-result');
   assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [successfulEffectId])).rows[0]!.state, 'SUCCEEDED');
+  await fixture.pool.query("INSERT INTO foundation.membership(tenant_id,subject_id,state,version) VALUES('grant-other',$1,'ACTIVE',1)", [subjectId]);
+  await addGrant({ id: 'write-uncertain-grant', target: 'grant-other', actions: ['write'] });
+  const uncertainScope = { targetTenantId: 'grant-other', resource: 'reports', action: 'write' };
   const singleConnectionPool = new Pool({ ...fixture.pool.options, max: 1, connectionTimeoutMillis: 1000 });
   try {
     const singleConnectionPermits = new PgBusinessPermitService(singleConnectionPool, { lockTimeoutMs: 1000 });
     let unknownEffectId = '';
-    await assert.rejects(singleConnectionPermits.runAuthorizedOperation(actor, scope, 'WRITE', async permit => {
+    await assert.rejects(singleConnectionPermits.runAuthorizedOperation(actor, uncertainScope, 'WRITE', async permit => {
       unknownEffectId = permit.effectId;
       throw new Error('external outcome not confirmed');
     }), /external outcome not confirmed/);
@@ -71,9 +74,69 @@ test('PostgreSQL permit uses current identity, effective ancestors, exact action
   await assert.rejects(permits.runAuthorizedOperation(actor, scope, 'READ', async () => 'unreachable'), /FORBIDDEN/);
 });
 
+test('external effect remains UNKNOWN until its registered provider proves an outcome, without replaying execution', async () => {
+  await fixture.pool.query("UPDATE foundation.tenant SET local_state='ACTIVE' WHERE id='grant-root'");
+  await addGrant({ id: 'effect-grant', target: 'grant-child' });
+  let resolved: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN' = 'UNKNOWN';
+  let executions = 0;
+  let lookups = 0;
+  const service = new PgBusinessPermitService(fixture.pool, {
+    lockTimeoutMs: 1000,
+    effectAdapters: [{
+      providerId: 'test-provider',
+      async execute({ effectId }) {
+        executions++;
+        return { receiptReference: `receipt:${effectId}` };
+      },
+      async resolve() { lookups++; return resolved; },
+    }],
+  });
+  const pending = await service.runAuthorizedEffect(actor, { targetTenantId: 'grant-child', resource: 'reports', action: 'read' }, 'test-provider');
+  assert.equal(pending.status, 'UNKNOWN');
+  assert.equal(executions, 1);
+  assert.equal(lookups, 1);
+  const ticket = await barrier.prepare(actor, { kind: 'TENANT', targetId: 'grant-child', expectedVersion: 1 }, async () => {});
+  let mutated = false;
+  assert.equal(await barrier.finish(actor, ticket.id, async () => {}, async () => { mutated = true; }), 'PENDING');
+  assert.equal(mutated, false);
+
+  resolved = 'SUCCEEDED';
+  assert.equal((await service.reconcileEffect(pending.effectId)).status, 'SUCCEEDED');
+  assert.equal(executions, 1);
+  assert.equal(lookups, 2);
+  assert.equal((await fixture.pool.query('SELECT state,provider_id,receipt_reference FROM foundation.security_effect WHERE id=$1', [pending.effectId])).rows[0]!.state, 'SUCCEEDED');
+  assert.equal(await barrier.finish(actor, ticket.id, async () => {}, async () => { mutated = true; }), 'COMPLETE');
+  assert.equal(mutated, true);
+  assert.equal((await service.reconcileEffect(pending.effectId)).status, 'SUCCEEDED');
+  assert.equal(lookups, 2);
+});
+
+test('external effect rejects unregistered providers and leaves unprovable outcomes UNKNOWN', async () => {
+  const scope = { targetTenantId: 'grant-child', resource: 'reports', action: 'read' };
+  let executions = 0;
+  const noProviders = new PgBusinessPermitService(fixture.pool, { lockTimeoutMs: 1000 });
+  await assert.rejects(noProviders.runAuthorizedEffect(actor, scope, 'missing-provider'), /INVALID_INPUT/);
+  assert.equal(executions, 0);
+
+  const service = new PgBusinessPermitService(fixture.pool, {
+    lockTimeoutMs: 1000,
+    effectAdapters: [{
+      providerId: 'uncertain-provider',
+      async execute() { executions++; throw new Error('provider timeout'); },
+      async resolve() { return 'UNKNOWN'; },
+    }],
+  });
+  const effect = await service.runAuthorizedEffect(actor, scope, 'uncertain-provider');
+  assert.equal(effect.status, 'UNKNOWN');
+  assert.equal(executions, 1);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'UNKNOWN');
+  assert.equal((await service.reconcileEffect(effect.effectId)).status, 'UNKNOWN');
+  assert.equal(executions, 1);
+});
+
 test('PostgreSQL permit rejects revoked, expired, unrelated-tenant and invalid-session grants', async () => {
   await fixture.pool.query("UPDATE foundation.tenant SET local_state='ACTIVE' WHERE id='grant-root'");
-  await fixture.pool.query("UPDATE foundation.access_grant SET state='REVOKED' WHERE id='grant-no-descendants'");
+  await fixture.pool.query("UPDATE foundation.access_grant SET state='REVOKED' WHERE id IN ('grant-no-descendants','effect-grant')");
   await addGrant({ id: 'grant-revoked', target: 'grant-child', state: 'REVOKED' });
   await addGrant({ id: 'grant-expired', target: 'grant-child', expires: new Date(Date.now() - 1).toISOString() });
   await addGrant({ id: 'grant-other-tenant', target: 'grant-other' });

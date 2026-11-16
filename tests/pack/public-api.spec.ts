@@ -6,9 +6,10 @@ test('internal business authorization query is not exposed outside the security 
   assert.equal('authorizeBusinessPermit' in postgres, false);
 });
 
-test('PostgreSQL business permits expose only the receipt-safe database operation runner', () => {
+test('PostgreSQL business permits expose receipt-bound effect execution and reconciliation', () => {
   const service = postgres.PgBusinessPermitService.prototype;
   assert.equal(typeof postgres.PgBusinessPermitService, 'function');
   assert.equal('runAuthorizedOperation' in service, true);
-  assert.equal('runAuthorizedEffect' in service, false);
+  assert.equal('runAuthorizedEffect' in service, true);
+  assert.equal('reconcileEffect' in service, true);
 });
