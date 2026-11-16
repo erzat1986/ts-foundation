@@ -57,3 +57,10 @@ test('job lease grants one owner, expiry transfers ownership and fences the old 
   await assert.rejects(store.checkpoint(owner, 'PUBLISHED'), /LEASE_LOST/);
   await store.checkpoint(next, 'VERIFIED');
 });
+
+test('supported PostgreSQL supplies UUID generation in pg_catalog without pgcrypto', async () => {
+  const extension = await pool.query("SELECT count(*)::int AS n FROM pg_extension WHERE extname='pgcrypto'");
+  assert.equal(extension.rows[0].n, 0);
+  const builtin = await pool.query('SELECT pg_catalog.gen_random_uuid()::text AS id');
+  assert.match(builtin.rows[0].id, /^[0-9a-f-]{36}$/);
+});
