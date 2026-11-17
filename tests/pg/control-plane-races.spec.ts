@@ -205,7 +205,12 @@ test('session, membership, and exact grant revocations coordinate around one unk
   assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.identity_session WHERE id=$1', [effectActor.sessionRef])).rows[0].n, 0);
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.security_intent WHERE id=ANY($1::uuid[]) AND state='COMPLETE'", [intentIds])).rows[0].n, 3);
   await assert.rejects(sessions.verify(effectToken), /UNAUTHENTICATED/);
+  await assert.rejects(
+    permits.runAuthorizedEffect(effectActor, scope, 'race-three-provider'),
+    /UNAUTHENTICATED/,
+  );
   assert.equal((await sessions.verify(actorToken)).sessionRef, actor.sessionRef);
+  assert.equal(executions, 1);
 
   const recorded = await fixture.pool.query(
     "SELECT aggregate_id,action FROM foundation.audit WHERE aggregate_id IN ('membership:race-tenant:race-three-admin','grant:race-three-target-grant',$1) ORDER BY aggregate_id",
