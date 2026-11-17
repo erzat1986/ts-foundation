@@ -87,7 +87,11 @@ export async function runAuthorizedSteps<T>(
         phase = 'BETWEEN_STEPS';
       } else if (acquireFailure) phase = 'ACQUIRE';
       else if ((phase as AuthorizedStepFailurePhase) !== 'VALIDATE' && operationFailure) phase = operationFailure.phase;
-      const code = error instanceof TenantError ? error.code : 'UNKNOWN_EFFECT';
+      let code: TenantErrorCode = 'UNKNOWN_EFFECT';
+      if (error instanceof TenantError) code = error.code;
+      else if (typeof error === 'object' && error !== null && 'code' in error && error.code === '55P03') {
+        code = 'RETRYABLE_CONFLICT';
+      }
       const outcome = operationFailure?.outcome ?? (acquireFailure?.registrationAttempted || effectId !== null ? 'UNKNOWN' : 'NOT_STARTED');
       const reason = (phase as AuthorizedStepFailurePhase) === 'VALIDATE' ? 'INVALID_RESULT'
         : operationFailure?.reason ?? (signal?.aborted ? 'CANCELLED' : 'ERROR');

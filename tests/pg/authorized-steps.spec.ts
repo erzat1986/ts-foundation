@@ -394,6 +394,93 @@ test('original step cause stays primary when UNKNOWN recording and release also 
   } finally { await pool.end(); }
 });
 
+test('A08 committed business work stays visible but a failed effect completion is UNKNOWN', async () => {
+  const pool = new Pool({ ...fixture.pool.options, max: 1 });
+  pool.on('connect', client => {
+    client.query = new Proxy(client.query, { apply(target, self, args) {
+      if (typeof args[0] === 'string' && args[0].includes("SET state='SUCCEEDED'")) {
+        return Promise.reject(new Error('injected-effect-completion-failure'));
+      }
+      return Reflect.apply(target, self, args);
+    } });
+  });
+  const journal = await fixture.pool.connect();
+  await journal.query('CREATE TEMP TABLE authorized_step_a08(value text)');
+  try {
+    let failure: unknown;
+    await assert.rejects(new PgBusinessPermitService(pool, { lockTimeoutMs: 1000 }).runAuthorizedSteps({
+      actor, scope, kind: 'WRITE', maxSteps: 1,
+      step: async () => {
+        await journal.query('BEGIN');
+        await journal.query("INSERT INTO authorized_step_a08(value) VALUES('committed-before-effect-completion')");
+        await journal.query('COMMIT');
+        return { done: true, value: 'committed' };
+      },
+    }), error => {
+      failure = error;
+      return error instanceof AuthorizedStepsError && error.phase === 'COMPLETE'
+        && error.outcome === 'UNKNOWN' && error.effectId !== null;
+    });
+    const error = failure as AuthorizedStepsError;
+    assert.equal(error.autoRetry, false);
+    assert.equal(error.cause instanceof Error ? error.cause.message : '', 'injected-effect-completion-failure');
+    assert.equal((await journal.query('SELECT value FROM authorized_step_a08')).rows[0]!.value, 'committed-before-effect-completion');
+    assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [error.effectId])).rows[0]!.state, 'UNKNOWN');
+  } finally {
+    journal.release();
+    await pool.end();
+  }
+});
+
+test('A11 acquire denial is NOT_STARTED and commit-response loss stays UNKNOWN with its effectId', async () => {
+  let deniedCalls = 0;
+  const deniedScope = { ...scope, resource: `a11-denied-${randomUUID()}` };
+  let denied: unknown;
+  await assert.rejects(permits.runAuthorizedSteps({ actor, scope: deniedScope, kind: 'WRITE', maxSteps: 1, step: async () => {
+    deniedCalls++;
+    return { done: true, value: 'must-not-run' };
+  } }), error => {
+    denied = error;
+    return error instanceof AuthorizedStepsError;
+  });
+  assert.ok(denied instanceof AuthorizedStepsError);
+  assert.equal((denied as AuthorizedStepsError).phase, 'ACQUIRE');
+  assert.equal((denied as AuthorizedStepsError).outcome, 'NOT_STARTED');
+  assert.match((denied as AuthorizedStepsError).effectId ?? '', /^[0-9a-f-]{36}$/);
+  assert.equal(deniedCalls, 0);
+  assert.equal((denied as AuthorizedStepsError).code, 'FORBIDDEN');
+  assert.equal((await fixture.pool.query('SELECT id FROM foundation.security_effect WHERE target_tenant_id=$1 AND resource=$2', [tenantId, deniedScope.resource])).rowCount, 0);
+
+  const pool = new Pool({ ...fixture.pool.options, max: 1 });
+  pool.on('connect', client => {
+    let loseCommitResponse = true;
+    client.query = new Proxy(client.query, { apply(target, self, args) {
+      if (args[0] === 'COMMIT' && loseCommitResponse) {
+        loseCommitResponse = false;
+        return Reflect.apply(target, self, args).then(() => { throw new Error('step-acquire-commit-response-lost'); });
+      }
+      return Reflect.apply(target, self, args);
+    } });
+  });
+  try {
+    let calls = 0;
+    let uncertain: unknown;
+    await assert.rejects(new PgBusinessPermitService(pool, { lockTimeoutMs: 1000 }).runAuthorizedSteps({ actor, scope, kind: 'WRITE', maxSteps: 1, step: async () => {
+      calls++;
+      return { done: true, value: 'must-not-run' };
+    } }), error => {
+      uncertain = error;
+      return error instanceof AuthorizedStepsError && error.phase === 'ACQUIRE'
+        && error.outcome === 'UNKNOWN' && error.effectId !== null;
+    });
+    const error = uncertain as AuthorizedStepsError;
+    assert.equal(calls, 0);
+    assert.equal(error.autoRetry, false);
+    assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [error.effectId])).rows[0]!.state, 'STARTED');
+    await fixture.pool.query('DELETE FROM foundation.security_effect WHERE id=$1', [error.effectId]);
+  } finally { await pool.end(); }
+});
+
 test('step deadline signals cooperatively and retains the permit until the callback settles', async () => {
   const deadlineTenant = `steps-deadline-${randomUUID()}`;
   const deadlineGrant = `steps-deadline-grant-${randomUUID()}`;
@@ -436,6 +523,64 @@ test('step deadline signals cooperatively and retains the permit until the callb
   assert.equal((failure as AuthorizedStepsError).outcome, 'SUCCEEDED');
   assert.equal((failure as AuthorizedStepsError).completedSteps, 1);
   assert.equal(await barrier.finish(deadlineActor, ticketId, async () => {}, async () => {}), 'COMPLETE');
+});
+
+test('C07 lock timeout maps to retryable conflict without starting a database step', async () => {
+  const lockHolder = await fixture.pool.connect();
+  await lockHolder.query('SELECT pg_advisory_lock(73002,1)');
+  let calls = 0;
+  let failure: unknown;
+  try {
+    await assert.rejects(new PgBusinessPermitService(fixture.pool, { lockTimeoutMs: 25 }).runAuthorizedSteps({
+      actor, scope, kind: 'WRITE', maxSteps: 1,
+      step: async () => { calls++; return { done: true, value: 'must-not-run' }; },
+    }), error => {
+      failure = error;
+      return error instanceof AuthorizedStepsError && error.code === 'RETRYABLE_CONFLICT'
+        && error.phase === 'ACQUIRE' && error.outcome === 'NOT_STARTED';
+    });
+  } finally {
+    await lockHolder.query('SELECT pg_advisory_unlock(73002,1)');
+    lockHolder.release();
+  }
+  const error = failure as AuthorizedStepsError;
+  assert.equal(calls, 0);
+  assert.equal((error.cause as { code?: string }).code, '55P03');
+  assert.equal(error.autoRetry, false);
+  assert.equal((await fixture.pool.query('SELECT id FROM foundation.security_effect WHERE id=$1', [error.effectId])).rowCount, 0);
+});
+
+test('C07 connection error during a step prevents success and stops the sequence', async () => {
+  const pool = new Pool({ ...fixture.pool.options, max: 1 });
+  try {
+    const service = new PgBusinessPermitService(pool, { lockTimeoutMs: 1000 });
+    let calls = 0;
+    let failure: unknown;
+    await assert.rejects(service.runAuthorizedSteps({ actor, scope, kind: 'WRITE', maxSteps: 2, step: async ({ effectId, signal }) => {
+      calls++;
+      const pid = (await fixture.pool.query<{ backend_pid: number }>(
+        'SELECT backend_pid FROM foundation.security_effect WHERE id=$1', [effectId],
+      )).rows[0]!.backend_pid;
+      const aborted = new Promise<void>(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      assert.equal((await fixture.pool.query<{ terminated: boolean }>(
+        'SELECT pg_terminate_backend($1) AS terminated', [pid],
+      )).rows[0]!.terminated, true);
+      await aborted;
+      return { done: false };
+    } }), error => {
+      failure = error;
+      return error instanceof AuthorizedStepsError && error.code === 'UNKNOWN_EFFECT'
+        && error.outcome === 'UNKNOWN';
+    });
+    const error = failure as AuthorizedStepsError;
+    assert.equal(error.phase, 'COMPLETE');
+    assert.equal(calls, 1);
+    assert.equal(error.autoRetry, false);
+    assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [error.effectId])).rows[0]!.state, 'UNKNOWN');
+  } finally { await pool.end(); }
 });
 
 test('untrusted copied contexts fail while the original factory context remains usable', async () => {
