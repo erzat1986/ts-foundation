@@ -21,7 +21,12 @@ export interface AuthorizedOperationOptions { readonly timeoutMs?: number; reado
 export type EffectResolution = 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
 export interface ExternalEffectAdapter {
   readonly providerId: string;
+  /**
+   * Runs one bounded effect while its fresh permit is held. For chunks, read/build/send only
+   * this chunk here; do not queue work that can outlive the returned promise.
+   */
   execute(context: AuthorizedOperationContext): Promise<{ readonly receiptReference: string }>;
+  /** Queries the provider's agreed acceptance point only; it must never resend the effect. */
   resolve(effectId: string, receiptReference: string | null, signal?: AbortSignal): Promise<EffectResolution>;
 }
 export interface AuthorizedEffectOptions { readonly signal?: AbortSignal; readonly timeoutMs?: number; }
