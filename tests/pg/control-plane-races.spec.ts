@@ -4,6 +4,7 @@ import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
 import {
   PgAccessGrantAdministrationService,
   PgBusinessPermitService,
+  PgIdentityAdministrationService,
   PgMembershipService,
   PgSessionIdentityAdapter,
 } from '@ts-foundation/tenant-postgres';
@@ -116,4 +117,107 @@ test('membership and exact grant revocations share an unknown effect barrier and
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.audit WHERE aggregate_id='grant:race-target-grant' AND action='business-grant.revoke'")).rows[0].n, 1);
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.outbox WHERE aggregate_id='membership:race-tenant:race-target' AND type='member.remove'")).rows[0].n, 1);
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.outbox WHERE aggregate_id='grant:race-target-grant' AND type='business-grant.revoke'")).rows[0].n, 1);
+});
+
+test('session, membership, and exact grant revocations coordinate around one unknown effect', async () => {
+  await sessions.registerSubject('race-three-admin');
+  const actorToken = await sessions.issueSession('race-three-admin', 60_000);
+  const actor = await contexts.create(actorToken, 'race-tenant');
+  await fixture.pool.query(
+    "INSERT INTO foundation.administrator(id,subject_id,scope_type,scope_tenant_id,actions,is_owner,state,version) VALUES ('race-three-admin-grant','race-three-admin','PLATFORM',NULL,ARRAY['*'],true,'ACTIVE',1)",
+  );
+  await fixture.pool.query(
+    "INSERT INTO foundation.membership(tenant_id,subject_id,state,version) VALUES ('race-tenant','race-three-admin','ACTIVE',1)",
+  );
+  await fixture.pool.query(
+    "INSERT INTO foundation.access_grant(id,subject_id,target_tenant_id,resource,actions,include_descendants,valid_from,expires_at,state,version,issued_by) VALUES ('race-three-target-grant','race-three-admin','race-tenant','reports',ARRAY['read'],false,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour','ACTIVE',1,'race-three-admin')",
+  );
+
+  const effectToken = await sessions.issueSession('race-three-admin', 60_000);
+  const effectActor = await contexts.create(effectToken, 'race-tenant');
+  assert.notEqual(effectActor.sessionRef, actor.sessionRef);
+  let resolution: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN' = 'UNKNOWN';
+  let executions = 0;
+  const permits = new PgBusinessPermitService(fixture.pool, {
+    lockTimeoutMs: 100,
+    effectAdapters: [{
+      providerId: 'race-three-provider',
+      async execute() {
+        executions++;
+        return { receiptReference: 'race-three-provider-receipt' };
+      },
+      async resolve() { return resolution; },
+    }],
+  });
+  const scope = { targetTenantId: 'race-tenant', resource: 'reports', action: 'read' };
+  const effect = await permits.runAuthorizedEffect(effectActor, scope, 'race-three-provider');
+  assert.equal(effect.status, 'UNKNOWN');
+
+  const [membershipPending, grantPending, sessionPending] = await Promise.all([
+    new PgMembershipService(fixture.pool, { lockTimeoutMs: 100 }).removeMember(actor, 'race-tenant', 'race-three-admin'),
+    new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).revokeGrant(actor, 'race-three-target-grant'),
+    new PgIdentityAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).revokeSession(actor, effectActor.sessionRef),
+  ]);
+  assert.equal(membershipPending.status, 'PENDING');
+  assert.equal(grantPending.status, 'PENDING');
+  assert.equal(sessionPending.status, 'PENDING');
+  assert.ok(membershipPending.intentId);
+  assert.ok(grantPending.intentId);
+  assert.ok(sessionPending.intentId);
+
+  const intentIds = [membershipPending.intentId, grantPending.intentId, sessionPending.intentId];
+  const intents = await fixture.pool.query(
+    'SELECT kind,target_id,subject_id,state FROM foundation.security_intent WHERE id=ANY($1::uuid[]) ORDER BY kind',
+    [intentIds],
+  );
+  assert.deepEqual(intents.rows, [
+    { kind: 'GRANT', target_id: 'race-three-target-grant', subject_id: null, state: 'PENDING' },
+    { kind: 'MEMBERSHIP', target_id: 'race-tenant', subject_id: 'race-three-admin', state: 'PENDING' },
+    { kind: 'SESSION', target_id: effectActor.sessionRef, subject_id: null, state: 'PENDING' },
+  ]);
+  await assert.rejects(
+    permits.runAuthorizedOperation(effectActor, scope, 'READ', async () => 'must not run'),
+    /FORBIDDEN/,
+  );
+  assert.equal(executions, 1);
+  assert.equal((await sessions.verify(actorToken)).sessionRef, actor.sessionRef);
+  assert.equal((await fixture.pool.query("SELECT state FROM foundation.membership WHERE tenant_id='race-tenant' AND subject_id='race-three-admin'")).rows[0].state, 'ACTIVE');
+  assert.equal((await fixture.pool.query("SELECT state FROM foundation.access_grant WHERE id='race-three-target-grant'")).rows[0].state, 'ACTIVE');
+  assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.identity_session WHERE id=$1', [effectActor.sessionRef])).rows[0].n, 1);
+
+  resolution = 'SUCCEEDED';
+  assert.equal((await permits.reconcileEffect(effect.effectId)).status, 'SUCCEEDED');
+  assert.equal(executions, 1);
+  const [membershipDone, grantDone, sessionDone] = await Promise.all([
+    new PgMembershipService(fixture.pool, { lockTimeoutMs: 100 }).resumeRemoveMember(actor, membershipPending.intentId),
+    new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).resumeRevokeGrant(actor, grantPending.intentId),
+    new PgIdentityAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).resumeRevokeSession(actor, sessionPending.intentId),
+  ]);
+  assert.equal(membershipDone.status, 'COMPLETE');
+  assert.equal(grantDone.status, 'COMPLETE');
+  assert.equal(sessionDone.status, 'COMPLETE');
+  assert.equal((await new PgMembershipService(fixture.pool).resumeRemoveMember(actor, membershipPending.intentId)).status, 'COMPLETE');
+  assert.equal((await new PgAccessGrantAdministrationService(fixture.pool).resumeRevokeGrant(actor, grantPending.intentId)).status, 'COMPLETE');
+  assert.equal((await new PgIdentityAdministrationService(fixture.pool).resumeRevokeSession(actor, sessionPending.intentId)).status, 'COMPLETE');
+
+  assert.equal((await fixture.pool.query("SELECT state FROM foundation.membership WHERE tenant_id='race-tenant' AND subject_id='race-three-admin'")).rows[0].state, 'REVOKED');
+  assert.equal((await fixture.pool.query("SELECT state FROM foundation.access_grant WHERE id='race-three-target-grant'")).rows[0].state, 'REVOKED');
+  assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.identity_session WHERE id=$1', [effectActor.sessionRef])).rows[0].n, 0);
+  assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.security_intent WHERE id=ANY($1::uuid[]) AND state='COMPLETE'", [intentIds])).rows[0].n, 3);
+  await assert.rejects(sessions.verify(effectToken), /UNAUTHENTICATED/);
+  assert.equal((await sessions.verify(actorToken)).sessionRef, actor.sessionRef);
+
+  const recorded = await fixture.pool.query(
+    "SELECT aggregate_id,action FROM foundation.audit WHERE aggregate_id IN ('membership:race-tenant:race-three-admin','grant:race-three-target-grant',$1) ORDER BY aggregate_id",
+    [`session:${effectActor.sessionRef}`],
+  );
+  assert.deepEqual(recorded.rows, [
+    { aggregate_id: `grant:race-three-target-grant`, action: 'business-grant.revoke' },
+    { aggregate_id: 'membership:race-tenant:race-three-admin', action: 'member.remove' },
+    { aggregate_id: `session:${effectActor.sessionRef}`, action: 'identity.session.revoke' },
+  ]);
+  assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.outbox WHERE aggregate_id='membership:race-tenant:race-three-admin' AND type='member.remove'")).rows[0].n, 1);
+  assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.outbox WHERE aggregate_id='grant:race-three-target-grant' AND type='business-grant.revoke'")).rows[0].n, 1);
+  assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.outbox WHERE aggregate_id=$1 AND type=\'identity.session.revoke\'', [`session:${effectActor.sessionRef}`])).rows[0].n, 1);
+  assert.equal(executions, 1);
 });
