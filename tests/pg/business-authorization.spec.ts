@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { test, after } from 'node:test';
+import { test, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
 import { PgBusinessPermitService } from '@ts-foundation/tenant-postgres';
@@ -9,6 +9,11 @@ import { createPgFixture } from './fixture.js';
 
 const fixture = await createPgFixture();
 after(() => fixture.close());
+const isolatedEffectGrantIds: string[] = [];
+afterEach(async () => {
+  if (isolatedEffectGrantIds.length === 0) return;
+  await fixture.pool.query('DELETE FROM foundation.access_grant WHERE id=ANY($1::text[])', [isolatedEffectGrantIds.splice(0)]);
+});
 
 const subjectId = `business-subject-${randomUUID()}`;
 await fixture.pool.query('INSERT INTO foundation.identity_subject(id) VALUES($1)', [subjectId]);
@@ -132,6 +137,144 @@ test('external effect rejects unregistered providers and leaves unprovable outco
   assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'UNKNOWN');
   assert.equal((await service.reconcileEffect(effect.effectId)).status, 'UNKNOWN');
   assert.equal(executions, 1);
+});
+
+test('M05e missing receipt and failed provider lookup remain UNKNOWN without replay', async () => {
+  const grantId = `empty-receipt-grant-${randomUUID()}`;
+  await addGrant({ id: grantId, target: 'grant-child' });
+  isolatedEffectGrantIds.push(grantId);
+  const providerId = `empty-receipt-${randomUUID()}`;
+  let executions = 0;
+  let lookups = 0;
+  const service = new PgBusinessPermitService(fixture.pool, {
+    lockTimeoutMs: 1000,
+    effectAdapters: [{
+      providerId,
+      async execute() { executions++; return { receiptReference: '' }; },
+      async resolve(_effectId, receiptReference) {
+        lookups++;
+        assert.equal(receiptReference, null);
+        throw new Error('provider-lookup-unavailable');
+      },
+    }],
+  });
+  const effect = await service.runAuthorizedEffect(actor,
+    { targetTenantId: 'grant-child', resource: 'reports', action: 'read' }, providerId);
+  assert.equal(effect.status, 'UNKNOWN');
+  assert.equal(executions, 1);
+  assert.equal(lookups, 0);
+  assert.equal((await fixture.pool.query('SELECT state,receipt_reference FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'UNKNOWN');
+  assert.equal((await fixture.pool.query('SELECT receipt_reference FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.receipt_reference, null);
+  assert.equal((await service.reconcileEffect(effect.effectId)).status, 'UNKNOWN');
+  assert.equal(lookups, 1);
+  assert.equal(executions, 1);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'UNKNOWN');
+});
+
+test('M05e reconciliation without its registered provider preserves UNKNOWN until the adapter returns', async () => {
+  const grantId = `offline-provider-grant-${randomUUID()}`;
+  await addGrant({ id: grantId, target: 'grant-child' });
+  isolatedEffectGrantIds.push(grantId);
+  const providerId = `offline-provider-${randomUUID()}`;
+  let executions = 0;
+  let lookups = 0;
+  let resolution: 'SUCCEEDED' | 'UNKNOWN' = 'UNKNOWN';
+  const registered = new PgBusinessPermitService(fixture.pool, {
+    lockTimeoutMs: 1000,
+    effectAdapters: [{
+      providerId,
+      async execute() { executions++; return { receiptReference: 'offline-provider-receipt' }; },
+      async resolve() { lookups++; return resolution; },
+    }],
+  });
+  const effect = await registered.runAuthorizedEffect(actor,
+    { targetTenantId: 'grant-child', resource: 'reports', action: 'read' }, providerId);
+  assert.equal(effect.status, 'UNKNOWN');
+  assert.equal(executions, 1);
+
+  const adapterUnavailable = new PgBusinessPermitService(fixture.pool, { lockTimeoutMs: 1000 });
+  assert.equal((await adapterUnavailable.reconcileEffect(effect.effectId)).status, 'UNKNOWN');
+  assert.equal(lookups, 1);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'UNKNOWN');
+
+  resolution = 'SUCCEEDED';
+  assert.equal((await registered.reconcileEffect(effect.effectId)).status, 'SUCCEEDED');
+  assert.equal(executions, 1);
+  assert.equal(lookups, 2);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'SUCCEEDED');
+});
+
+test('M05e concurrent reconciliation converges on the provider terminal result', async () => {
+  const grantId = `concurrent-reconcile-grant-${randomUUID()}`;
+  await addGrant({ id: grantId, target: 'grant-child' });
+  isolatedEffectGrantIds.push(grantId);
+  const providerId = `concurrent-reconcile-${randomUUID()}`;
+  let executions = 0;
+  let lookups = 0;
+  let concurrentLookups = 0;
+  let markBothStarted!: () => void;
+  const bothStarted = new Promise<void>(resolve => { markBothStarted = resolve; });
+  let releaseLookup!: (result: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN') => void;
+  const gatedResult = new Promise<'SUCCEEDED' | 'FAILED' | 'UNKNOWN'>(resolve => { releaseLookup = resolve; });
+  const service = new PgBusinessPermitService(fixture.pool, {
+    lockTimeoutMs: 1000,
+    effectAdapters: [{
+      providerId,
+      async execute() { executions++; return { receiptReference: 'stable-provider-receipt' }; },
+      async resolve() {
+        lookups++;
+        if (lookups === 1) return 'UNKNOWN';
+        concurrentLookups++;
+        if (concurrentLookups === 2) markBothStarted();
+        return gatedResult;
+      },
+    }],
+  });
+  const effect = await service.runAuthorizedEffect(actor,
+    { targetTenantId: 'grant-child', resource: 'reports', action: 'read' }, providerId);
+  assert.equal(effect.status, 'UNKNOWN');
+  const first = service.reconcileEffect(effect.effectId);
+  const second = service.reconcileEffect(effect.effectId);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 2000); });
+  const bothReachedProvider = await Promise.race([bothStarted.then(() => true), timeout]);
+  if (timer) clearTimeout(timer);
+  if (!bothReachedProvider) {
+    releaseLookup('UNKNOWN');
+    await Promise.all([first, second]);
+    assert.fail('both concurrent reconcile calls must reach provider resolve');
+  }
+  releaseLookup('SUCCEEDED');
+  const outcomes = await Promise.all([first, second]);
+  assert.deepEqual(outcomes.map(result => result.status), ['SUCCEEDED', 'SUCCEEDED']);
+  assert.equal(executions, 1);
+  assert.equal(lookups, 3);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'SUCCEEDED');
+});
+
+test('M05e FAILED terminal reconciliation is idempotent and does not re-query the provider', async () => {
+  const grantId = `failed-reconcile-grant-${randomUUID()}`;
+  await addGrant({ id: grantId, target: 'grant-child' });
+  isolatedEffectGrantIds.push(grantId);
+  const providerId = `failed-reconcile-${randomUUID()}`;
+  let executions = 0;
+  let lookups = 0;
+  const service = new PgBusinessPermitService(fixture.pool, {
+    lockTimeoutMs: 1000,
+    effectAdapters: [{
+      providerId,
+      async execute() { executions++; return { receiptReference: 'provider-confirmed-failure' }; },
+      async resolve() { lookups++; return 'FAILED'; },
+    }],
+  });
+  const effect = await service.runAuthorizedEffect(actor,
+    { targetTenantId: 'grant-child', resource: 'reports', action: 'read' }, providerId);
+  assert.equal(effect.status, 'FAILED');
+  assert.equal((await service.reconcileEffect(effect.effectId)).status, 'FAILED');
+  assert.equal((await service.reconcileEffect(effect.effectId)).status, 'FAILED');
+  assert.equal(executions, 1);
+  assert.equal(lookups, 1);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effect.effectId])).rows[0]!.state, 'FAILED');
 });
 
 test('permit cleanup failure preserves the operation error and exposes the effect id', async () => {
