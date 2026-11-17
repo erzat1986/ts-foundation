@@ -14,6 +14,14 @@ test('PostgreSQL business permits expose receipt-bound effect execution and reco
   assert.equal('reconcileEffect' in service, true);
 });
 
+test('authorized database steps expose only the bounded runner and safe error contract', () => {
+  const service = postgres.PgBusinessPermitService.prototype;
+  assert.equal(typeof service.runAuthorizedSteps, 'function');
+  assert.equal(typeof postgres.AuthorizedStepsError, 'function');
+  assert.equal('PgSecurityBarrier' in postgres, false);
+  assert.equal('getAuthorizedOperationFailure' in postgres, false);
+});
+
 test('PostgreSQL membership revocation exposes a fixed facade, not caller-controlled security callbacks', () => {
   assert.equal(typeof postgres.PgMembershipService, 'function');
   assert.equal('PgSecurityChangeCoordinator' in postgres, false);
