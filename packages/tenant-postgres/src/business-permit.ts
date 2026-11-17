@@ -7,8 +7,11 @@ import { PgSecurityBarrier } from './security-barrier.js';
 import { authorizeBusinessPermit } from './business-authorization.js';
 import { runAuthorizedSteps as runSteps } from './authorized-steps.js';
 import type { AuthorizedStepsOptions, AuthorizedStepsResult } from './authorized-steps.js';
+import { runAuthorizedEffectSteps as runEffectSteps } from './authorized-effect-steps.js';
+import type { AuthorizedEffectStepsOptions, AuthorizedEffectStepsResult } from './authorized-effect-steps.js';
 import { attachAuthorizedOperationFailure } from './operation-failure.js';
 import type { AuthorizedOperationOutcome, AuthorizedOperationPhase, AuthorizedOperationReason } from './operation-failure.js';
+import { registerEffectProviders } from './effect-provider-registry.js';
 
 export interface AuthorizedOperationContext {
   readonly effectId: string;
@@ -19,9 +22,10 @@ export type EffectResolution = 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
 export interface ExternalEffectAdapter {
   readonly providerId: string;
   execute(context: AuthorizedOperationContext): Promise<{ readonly receiptReference: string }>;
-  resolve(effectId: string, receiptReference: string | null): Promise<EffectResolution>;
+  resolve(effectId: string, receiptReference: string | null, signal?: AbortSignal): Promise<EffectResolution>;
 }
-export interface EffectRunResult { readonly status: EffectResolution; readonly effectId: string; }
+export interface AuthorizedEffectOptions { readonly signal?: AbortSignal; readonly timeoutMs?: number; }
+export interface EffectRunResult { readonly status: EffectResolution; readonly effectId: string; readonly reason?: 'DEADLINE' | 'CANCELLED'; }
 interface EffectRecord { id: string; state: EffectResolution | 'STARTED'; provider_id: string | null; receipt_reference: string | null; }
 
 export class PgBusinessPermitService {
@@ -33,6 +37,7 @@ export class PgBusinessPermitService {
     const adapters = options.effectAdapters ?? [];
     if (adapters.some(adapter => !/^[A-Za-z0-9._-]{1,64}$/.test(adapter.providerId)) || new Set(adapters.map(adapter => adapter.providerId)).size !== adapters.length) throw new TenantError('INVALID_INPUT');
     this.effectAdapters = new Map(adapters.map(adapter => [adapter.providerId, adapter]));
+    registerEffectProviders(this, this.effectAdapters.keys());
   }
 
   /**
@@ -147,35 +152,85 @@ export class PgBusinessPermitService {
     return runSteps(this, options);
   }
 
-  async runAuthorizedEffect(actor: TenantContext, scope: BusinessScope, providerId: string): Promise<EffectRunResult> {
+  runAuthorizedEffectSteps(options: AuthorizedEffectStepsOptions): Promise<AuthorizedEffectStepsResult> {
+    return runEffectSteps(this, options);
+  }
+
+  async runAuthorizedEffect(actor: TenantContext, scope: BusinessScope, providerId: string, options: AuthorizedEffectOptions = {}): Promise<EffectRunResult> {
     const adapter = this.effectAdapters.get(providerId);
-    if (!adapter) throw new TenantError('INVALID_INPUT');
+    const callerSignal = options.signal;
+    const effectScope = { ...scope };
+    const timeoutMs = options.timeoutMs;
+    if (!adapter || (callerSignal !== undefined && !(callerSignal instanceof AbortSignal))
+      || (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000))) throw new TenantError('INVALID_INPUT');
+    if (callerSignal?.aborted) throw new TenantError('UNKNOWN_EFFECT');
     const lease: EffectLease = await this.barrier.acquire(
       actor,
-      scope,
+      effectScope,
       'EFFECT',
-      (query, blockedGrantIds) => authorizeBusinessPermit(query, actor, scope, blockedGrantIds, Date.now()),
+      (query, blockedGrantIds) => authorizeBusinessPermit(query, actor, effectScope, blockedGrantIds, Date.now()),
       providerId,
     );
     let receipt: EffectReceipt | undefined;
+    const controller = new AbortController();
+    let interruptReason: 'DEADLINE' | 'CANCELLED' | undefined;
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      interruptReason = 'DEADLINE';
+      if (!controller.signal.aborted) controller.abort(new TenantError('UNKNOWN_EFFECT'));
+    }, timeoutMs);
+    const relayAbort = (signal: AbortSignal): void => { if (!controller.signal.aborted) controller.abort(signal.reason); };
+    const onLeaseAbort = (): void => relayAbort(lease.signal);
+    const onCallerAbort = (): void => { interruptReason = 'CANCELLED'; if (callerSignal) relayAbort(callerSignal); };
+    lease.signal.addEventListener('abort', onLeaseAbort, { once: true });
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+    let terminalOutcome: AuthorizedOperationOutcome = 'UNKNOWN';
     try {
-      const result = await adapter.execute({ effectId: lease.effectId, signal: lease.signal });
+      if (callerSignal?.aborted || lease.signal.aborted) {
+        await lease.unknown();
+        terminalOutcome = 'UNKNOWN';
+        return { status: 'UNKNOWN', effectId: lease.effectId, ...(interruptReason ? { reason: interruptReason } : {}) };
+      }
+      const result = await adapter.execute({ effectId: lease.effectId, signal: controller.signal });
       if (!result.receiptReference || result.receiptReference.length > 512) {
         await lease.unknown();
-        return { status: 'UNKNOWN', effectId: lease.effectId };
+        terminalOutcome = 'UNKNOWN';
+        return { status: 'UNKNOWN', effectId: lease.effectId, ...(interruptReason ? { reason: interruptReason } : {}) };
       }
       receipt = { providerId, receiptReference: result.receiptReference };
-      const status = await adapter.resolve(lease.effectId, result.receiptReference);
-      if (status === 'SUCCEEDED') await lease.complete(receipt);
-      else if (status === 'FAILED') await lease.fail(receipt);
-      else await lease.unknown(receipt);
-      return { status, effectId: lease.effectId };
-    } catch {
+      if (controller.signal.aborted) {
+        await lease.unknown(receipt);
+        terminalOutcome = 'UNKNOWN';
+        return { status: 'UNKNOWN', effectId: lease.effectId, ...(interruptReason ? { reason: interruptReason } : {}) };
+      }
+      const status = await adapter.resolve(lease.effectId, result.receiptReference, controller.signal);
+      if (!['SUCCEEDED', 'FAILED', 'UNKNOWN'].includes(status) || controller.signal.aborted) {
+        await lease.unknown(receipt);
+        terminalOutcome = 'UNKNOWN';
+        return { status: 'UNKNOWN', effectId: lease.effectId, ...(interruptReason ? { reason: interruptReason } : {}) };
+      }
+      if (status === 'SUCCEEDED') { await lease.complete(receipt); terminalOutcome = 'SUCCEEDED'; }
+      else if (status === 'FAILED') { await lease.fail(receipt); terminalOutcome = 'FAILED'; }
+      else { await lease.unknown(receipt); terminalOutcome = 'UNKNOWN'; }
+      return { status, effectId: lease.effectId, ...(interruptReason ? { reason: interruptReason } : {}) };
+    } catch (error) {
       // 执行或查询抛错无法证明外部结果；留UNKNOWN并由后续reconcile查询，不重放execute。
-      await lease.unknown(receipt);
-      return { status: 'UNKNOWN', effectId: lease.effectId };
+      try { await lease.unknown(receipt); terminalOutcome = 'UNKNOWN'; }
+      catch (markError) {
+        attachAuthorizedOperationFailure(markError, { effectId: lease.effectId, cause: error, phase: 'COMPLETE', outcome: 'UNKNOWN', cleanupErrors: [markError] });
+        throw markError;
+      }
+      const unknownResult: EffectRunResult = { status: 'UNKNOWN', effectId: lease.effectId, ...(interruptReason ? { reason: interruptReason } : {}) };
+      attachAuthorizedOperationFailure(unknownResult, { effectId: lease.effectId, cause: error, phase: 'EXECUTE', outcome: 'UNKNOWN', cleanupErrors: [], ...(interruptReason ? { reason: interruptReason } : {}) });
+      return unknownResult;
     } finally {
-      await lease.release();
+      if (timer !== undefined) clearTimeout(timer);
+      lease.signal.removeEventListener('abort', onLeaseAbort);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+      try { await lease.release(); }
+      catch (error) {
+        attachAuthorizedOperationFailure(error, { effectId: lease.effectId, cause: error, phase: 'RELEASE', outcome: terminalOutcome, cleanupErrors: [error] });
+        throw error;
+      }
     }
   }
 

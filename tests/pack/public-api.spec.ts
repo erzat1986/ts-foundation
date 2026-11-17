@@ -22,6 +22,14 @@ test('authorized database steps expose only the bounded runner and safe error co
   assert.equal('getAuthorizedOperationFailure' in postgres, false);
 });
 
+test('authorized external effect steps expose the registered-provider runner without internal registry helpers', () => {
+  const service = postgres.PgBusinessPermitService.prototype;
+  assert.equal(typeof service.runAuthorizedEffectSteps, 'function');
+  assert.equal('hasEffectProvider' in service, false);
+  assert.equal(typeof postgres.AuthorizedEffectStepsError, 'function');
+  assert.equal('isRegisteredEffectProvider' in postgres, false);
+});
+
 test('PostgreSQL membership revocation exposes a fixed facade, not caller-controlled security callbacks', () => {
   assert.equal(typeof postgres.PgMembershipService, 'function');
   assert.equal('PgSecurityChangeCoordinator' in postgres, false);
