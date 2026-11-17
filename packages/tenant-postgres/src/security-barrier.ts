@@ -10,13 +10,18 @@ export type SecurityTarget =
   | { readonly kind: 'TENANT' | 'SUBJECT' | 'SESSION' | 'GRANT'; readonly targetId: string; readonly expectedVersion: number }
   | { readonly kind: 'MEMBERSHIP'; readonly targetId: string; readonly subjectId: string; readonly expectedVersion: number };
 export interface EffectReceipt { readonly providerId: string; readonly receiptReference: string; }
-export interface EffectLease { readonly effectId: string; readonly signal: AbortSignal; complete(receipt?: EffectReceipt): Promise<void>; fail(receipt: EffectReceipt): Promise<void>; unknown(receipt?: EffectReceipt): Promise<void>; release(): Promise<void>; }
+export interface EffectLease { readonly effectId: string; readonly signal: AbortSignal; complete(receipt?: EffectReceipt): Promise<void>; fail(receipt?: EffectReceipt): Promise<void>; unknown(receipt?: EffectReceipt): Promise<void>; release(): Promise<void>; }
 type AuthorizePermit = (query: TransactionQuery, blockedGrants: readonly string[]) => Promise<PermitSnapshot>;
 type AuthorizeChange = (query: TransactionQuery, target: SecurityTarget) => Promise<void>;
 interface IntentRow { id: string; kind: SecurityTarget['kind']; target_id: string; subject_id: string | null; expected_version: number; actor_subject_id: string; actor_session_ref: string; state: string; }
 const isVersionConflict = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === 'VERSION_CONFLICT';
 const isLockTimeout = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === '55P03';
 const isLastPlatformOwner = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === 'LAST_PLATFORM_OWNER';
+export interface PermitAcquireFailure { readonly effectId: string; readonly registrationAttempted: boolean; }
+const permitAcquireFailures = new WeakMap<object, PermitAcquireFailure>();
+export function getPermitAcquireFailure(error: unknown): PermitAcquireFailure | undefined {
+  return typeof error === 'object' && error !== null ? permitAcquireFailures.get(error) : undefined;
+}
 
 // 屏障原语本身不代替身份、grant、路由判定；调用方须提供事务内的资格校验。
 export class PgSecurityBarrier {
@@ -73,7 +78,7 @@ export class PgSecurityBarrier {
     if ((kind === 'EFFECT') !== (effectProviderId !== undefined) || (effectProviderId !== undefined && (!/^[A-Za-z0-9._-]{1,64}$/.test(effectProviderId)))) throw new TenantError('INVALID_INPUT');
     const client = await this.pool.connect();
     const controller = new AbortController();
-    let released = false; let locked = false; let registration = false; let terminal = false; let unknownOutcome = false;
+    let released = false; let locked = false; let registration = false; let effectRegistrationAttempted = false; let terminal = false; let unknownOutcome = false;
     const releaseClient = (broken = false): void => { if (!released) { released = true; client.release(broken); } };
     const onError = (): void => { controller.abort(new TenantError('UNKNOWN_EFFECT')); releaseClient(true); };
     client.on('error', onError);
@@ -89,6 +94,7 @@ export class PgSecurityBarrier {
       if (pending.rows.some(i => (i.kind === 'TENANT' && snapshot.ancestorIds.includes(i.target_id)) || (i.kind === 'SUBJECT' && i.target_id === actor.subjectId) || (i.kind === 'SESSION' && i.target_id === actor.sessionRef) || (i.kind === 'MEMBERSHIP' && i.target_id === scope.targetTenantId && i.subject_id === actor.subjectId))) throw new TenantError('SECURITY_PENDING');
       const freeze = await client.query<{ mode: string }>('SELECT mode FROM foundation.security_freeze WHERE tenant_id=ANY($1::text[])', [snapshot.ancestorIds]);
       if (freeze.rows.some(f => f.mode === 'ALL_FROZEN' || kind !== 'READ')) throw new TenantError('TENANT_FROZEN');
+      effectRegistrationAttempted = true;
       await client.query('INSERT INTO foundation.security_effect(id,actor_subject_id,actor_session_ref,target_tenant_id,resource,action,kind,identity_version,tree_version,route_version,ancestor_ids,grant_ids,backend_pid,state,provider_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,pg_backend_pid(),$13,$14)', [effectId,actor.subjectId,actor.sessionRef,scope.targetTenantId,scope.resource,scope.action,kind,actor.identityVersion,snapshot.treeVersion,snapshot.routeVersion,snapshot.ancestorIds,snapshot.grantIds,'STARTED',effectProviderId ?? null]);
       await client.query('COMMIT'); registration = false;
       return {
@@ -103,7 +109,9 @@ export class PgSecurityBarrier {
         fail: async receipt => {
           if (controller.signal.aborted || unknownOutcome || released) throw new TenantError('UNKNOWN_EFFECT');
           this.assertReceipt(kind, effectProviderId, receipt);
-          const done = await client.query("UPDATE foundation.security_effect SET state='FAILED',receipt_reference=$2 WHERE id=$1 AND state='STARTED' AND provider_id=$3", [effectId,receipt.receiptReference,receipt.providerId]);
+          const done = kind === 'EFFECT'
+            ? await client.query("UPDATE foundation.security_effect SET state='FAILED',receipt_reference=$2 WHERE id=$1 AND state='STARTED' AND provider_id=$3", [effectId,receipt!.receiptReference,receipt!.providerId])
+            : await client.query("UPDATE foundation.security_effect SET state='FAILED' WHERE id=$1 AND state='STARTED' AND provider_id IS NULL", [effectId]);
           if (done.rowCount !== 1) throw new TenantError('UNKNOWN_EFFECT');
           terminal = true;
         },
@@ -124,6 +132,9 @@ export class PgSecurityBarrier {
         },
       };
     } catch (error) {
+      if (error && (typeof error === 'object' || typeof error === 'function')) {
+        permitAcquireFailures.set(error as object, { effectId, registrationAttempted: effectRegistrationAttempted });
+      }
       try { if (registration && !released) await client.query('ROLLBACK'); if (locked && !released) await this.unlock(client,true); }
       catch { releaseClient(true); }
       finally { client.removeListener('error',onError); releaseClient(this.tainted.has(client)); }

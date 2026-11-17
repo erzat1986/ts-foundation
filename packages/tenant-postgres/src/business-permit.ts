@@ -9,6 +9,7 @@ export interface AuthorizedOperationContext {
   readonly effectId: string;
   readonly signal: AbortSignal;
 }
+export interface AuthorizedOperationOptions { readonly timeoutMs?: number; readonly signal?: AbortSignal; }
 export type EffectResolution = 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
 export interface ExternalEffectAdapter {
   readonly providerId: string;
@@ -39,25 +40,60 @@ export class PgBusinessPermitService {
     scope: BusinessScope,
     kind: 'READ' | 'WRITE',
     operation: (permit: AuthorizedOperationContext) => Promise<T>,
+    options: AuthorizedOperationOptions = {},
   ): Promise<T> {
+    const operationScope = { ...scope };
+    const timeoutMs = options.timeoutMs;
+    const callerSignal = options.signal;
     if (kind !== 'READ' && kind !== 'WRITE') throw new TenantError('INVALID_INPUT');
+    if ((timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000))
+      || (callerSignal !== undefined && !(callerSignal instanceof AbortSignal))) throw new TenantError('INVALID_INPUT');
+    if (callerSignal?.aborted) throw new TenantError('UNKNOWN_EFFECT');
     const lease: EffectLease = await this.barrier.acquire(
       actor,
-      scope,
+      operationScope,
       kind,
-      (query, blockedGrantIds) => authorizeBusinessPermit(query, actor, scope, blockedGrantIds, Date.now()),
+      (query, blockedGrantIds) => authorizeBusinessPermit(query, actor, operationScope, blockedGrantIds, Date.now()),
+    );
+    let result: T | undefined;
+    let failure: unknown;
+    const operationController = new AbortController();
+    let interrupted = false;
+    const abortOperation = (reason?: unknown): void => {
+      interrupted = true;
+      operationController.abort(reason);
+    };
+    const onLeaseAbort = (): void => abortOperation(lease.signal.reason);
+    const onCallerAbort = (): void => abortOperation(callerSignal?.reason);
+    lease.signal.addEventListener('abort', onLeaseAbort, { once: true });
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+    const timer = timeoutMs === undefined ? undefined : setTimeout(
+      () => abortOperation(new TenantError('UNKNOWN_EFFECT')), timeoutMs,
     );
     try {
-      const result = await operation({ effectId: lease.effectId, signal: lease.signal });
-      await lease.complete();
-      return result;
+      if (callerSignal?.aborted) {
+        await lease.fail();
+        failure = new TenantError('UNKNOWN_EFFECT');
+      } else {
+        result = await operation({ effectId: lease.effectId, signal: operationController.signal });
+        await lease.complete();
+        if (interrupted) failure = new TenantError('UNKNOWN_EFFECT');
+      }
     } catch (error) {
-      // 业务调用抛错不证明外部副作用未发生，必须保留UNKNOWN供后续对账。
-      await lease.unknown();
-      throw error;
-    } finally {
-      await lease.release();
+      failure = error;
+      // 业务调用抛错不证明副作用未发生；UNKNOWN记录失败不能遮盖原始错误。
+      try { await lease.unknown(); }
+      catch (cleanupError) { failure = new AggregateError([error, cleanupError], 'AUTHORIZED_OPERATION_FAILED', { cause: error }); }
     }
+    if (timer !== undefined) clearTimeout(timer);
+    lease.signal.removeEventListener('abort', onLeaseAbort);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+    try { await lease.release(); }
+    catch (releaseError) {
+      failure = failure === undefined ? releaseError : new AggregateError([failure, releaseError], 'AUTHORIZED_OPERATION_CLEANUP_FAILED', { cause: failure });
+    }
+    if (failure !== undefined) throw failure;
+    return result as T;
   }
 
   async runAuthorizedEffect(actor: TenantContext, scope: BusinessScope, providerId: string): Promise<EffectRunResult> {

@@ -134,6 +134,113 @@ test('external effect rejects unregistered providers and leaves unprovable outco
   assert.equal(executions, 1);
 });
 
+test('permit cleanup failure preserves the operation error and exposes the effect id', async () => {
+  const pool = new Pool({ ...fixture.pool.options, max: 1 });
+  let effectId = '';
+  pool.on('connect', client => {
+    client.query = new Proxy(client.query, { apply(target, self, args) {
+      if (typeof args[0] === 'string' && args[0].includes("SET state='UNKNOWN'")) {
+        return Promise.reject(new Error('injected-unknown-write-failure'));
+      }
+      return Reflect.apply(target, self, args);
+    } });
+  });
+  try {
+    const service = new PgBusinessPermitService(pool, { lockTimeoutMs: 1000 });
+    await assert.rejects(service.runAuthorizedOperation(actor,
+      { targetTenantId: 'grant-child', resource: 'reports', action: 'read' }, 'READ', async permit => {
+        effectId = permit.effectId;
+        throw new Error('original-operation-failure');
+      }), (error: unknown) => {
+        const messages: string[] = [];
+        const collect = (value: unknown): void => {
+          if (value instanceof AggregateError) value.errors.forEach(collect);
+          else if (value instanceof Error) messages.push(value.message);
+        };
+        collect(error);
+        return messages.includes('original-operation-failure') && messages.includes('injected-unknown-write-failure');
+      });
+    assert.ok(effectId);
+    assert.equal((await pool.query('SELECT count(*)::int AS count FROM foundation.security_effect WHERE id=$1', [effectId])).rows[0]!.count, 1);
+  } finally { await pool.end(); }
+});
+
+test('release failure after confirmed operation retains the successful effect outcome', async () => {
+  const pool = new Pool({ ...fixture.pool.options, max: 1 });
+  let effectId = '';
+  pool.on('connect', client => {
+    client.query = new Proxy(client.query, { apply(target, self, args) {
+      if (typeof args[0] === 'string' && args[0].includes('pg_advisory_unlock_shared')) {
+        return Promise.reject(new Error('injected-release-failure'));
+      }
+      return Reflect.apply(target, self, args);
+    } });
+  });
+  try {
+    const service = new PgBusinessPermitService(pool, { lockTimeoutMs: 1000 });
+    await assert.rejects(service.runAuthorizedOperation(actor,
+      { targetTenantId: 'grant-child', resource: 'reports', action: 'read' }, 'READ', async permit => {
+        effectId = permit.effectId;
+        return 'already-completed';
+      }), /injected-release-failure/);
+    assert.equal((await pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effectId])).rows[0]!.state, 'SUCCEEDED');
+  } finally { await pool.end(); }
+});
+
+test('operation deadline aborts cooperatively but keeps the permit until the callback settles', async () => {
+  await fixture.pool.query("INSERT INTO foundation.tenant(id,name,local_state,provisioning_state,isolation_mode,version) VALUES('deadline-tenant','deadline','ACTIVE','READY','SHARED',1)");
+  await fixture.pool.query("INSERT INTO foundation.tenant_closure(ancestor_id,descendant_id,depth) VALUES('deadline-tenant','deadline-tenant',0)");
+  await fixture.pool.query("INSERT INTO foundation.membership(tenant_id,subject_id,state,version) VALUES('deadline-tenant',$1,'ACTIVE',1)", [subjectId]);
+  await addGrant({ id: 'deadline-grant', target: 'deadline-tenant', actions: ['write'] });
+  const deadlineService = new PgBusinessPermitService(fixture.pool, { lockTimeoutMs: 1000 });
+  let entered!: () => void; let settle!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { settle = resolve; });
+  let effectId = '';
+  let seenSignal!: AbortSignal;
+  const running = deadlineService.runAuthorizedOperation(actor,
+    { targetTenantId: 'deadline-tenant', resource: 'reports', action: 'write' }, 'WRITE', async permit => {
+      effectId = permit.effectId; seenSignal = permit.signal; entered(); await held; return 'late-result';
+    }, { timeoutMs: 20 });
+  await started;
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(seenSignal.aborted, true);
+  const ticket = await barrier.prepare(actor, { kind: 'TENANT', targetId: 'deadline-tenant', expectedVersion: 1 }, async () => {});
+  assert.equal(await barrier.finish(actor, ticket.id, async () => {}, async () => {}), 'PENDING');
+  settle();
+  await assert.rejects(running, /UNKNOWN_EFFECT/);
+  assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effectId])).rows[0]!.state, 'SUCCEEDED');
+  assert.equal(await barrier.finish(actor, ticket.id, async () => {}, async () => {}), 'COMPLETE');
+});
+
+test('caller cancellation during permit acquisition never invokes the operation callback', async () => {
+  await fixture.pool.query("INSERT INTO foundation.tenant(id,name,local_state,provisioning_state,isolation_mode,version) VALUES('cancel-tenant','cancel','ACTIVE','READY','SHARED',1)");
+  await fixture.pool.query("INSERT INTO foundation.tenant_closure(ancestor_id,descendant_id,depth) VALUES('cancel-tenant','cancel-tenant',0)");
+  await fixture.pool.query("INSERT INTO foundation.membership(tenant_id,subject_id,state,version) VALUES('cancel-tenant',$1,'ACTIVE',1)", [subjectId]);
+  await addGrant({ id: 'cancel-grant', target: 'cancel-tenant', actions: ['write'] });
+  let connectEntered!: () => void; let continueConnect!: () => void;
+  const entered = new Promise<void>(resolve => { connectEntered = resolve; });
+  const gate = new Promise<void>(resolve => { continueConnect = resolve; });
+  const delayedPool = new Proxy(fixture.pool, { get(target, key, receiver) {
+    if (key === 'connect') return async () => { connectEntered(); await gate; return target.connect(); };
+    const value = Reflect.get(target, key, receiver);
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  const service = new PgBusinessPermitService(delayedPool, { lockTimeoutMs: 1000 });
+  const controller = new AbortController();
+  let callbackCalled = false;
+  const operation = service.runAuthorizedOperation(actor,
+    { targetTenantId: 'cancel-tenant', resource: 'reports', action: 'write' }, 'WRITE', async () => {
+      callbackCalled = true; return 'must-not-run';
+    }, { signal: controller.signal });
+  await entered;
+  controller.abort(new Error('caller-cancelled-during-acquire'));
+  continueConnect();
+  await assert.rejects(operation, /UNKNOWN_EFFECT/);
+  assert.equal(callbackCalled, false);
+  assert.equal((await fixture.pool.query("SELECT state FROM foundation.security_effect WHERE target_tenant_id='cancel-tenant'")).rows[0]!.state, 'FAILED');
+});
+
 test('PostgreSQL permit rejects revoked, expired, unrelated-tenant and invalid-session grants', async () => {
   await fixture.pool.query("UPDATE foundation.tenant SET local_state='ACTIVE' WHERE id='grant-root'");
   await fixture.pool.query("UPDATE foundation.access_grant SET state='REVOKED' WHERE id IN ('grant-no-descendants','effect-grant')");

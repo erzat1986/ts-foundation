@@ -3,7 +3,7 @@ import { Pool } from 'pg';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
-import { PgSecurityBarrier } from '../../packages/tenant-postgres/src/security-barrier.js';
+import { getPermitAcquireFailure, PgSecurityBarrier } from '../../packages/tenant-postgres/src/security-barrier.js';
 import { createPgFixture } from './fixture.js';
 const fixture = await createPgFixture();
 after(() => fixture.close());
@@ -13,6 +13,33 @@ const actor = await factory.create('synthetic-test-identity', 'A');
 // 此文件只证明屏障原语；真正的grant/身份/路由资格由后续整合测试证明。
 const authorize = async () => ({ ancestorIds: ['A'], grantIds: ['grant-1'], treeVersion: 1, routeVersion: null });
 const barrier = new PgSecurityBarrier(fixture.pool, { lockTimeoutMs: 25 });
+
+test('permit acquire error reports effect registration uncertainty after commit response loss', async () => {
+  const pool = new Pool({ ...fixture.pool.options, max: 1 });
+  pool.on('connect', client => {
+    let loseCommitResponse = true;
+    client.query = new Proxy(client.query, { apply(target, self, args) {
+      if (args[0] === 'COMMIT' && loseCommitResponse) {
+        loseCommitResponse = false;
+        return Reflect.apply(target, self, args).then(() => { throw new Error('commit-response-lost'); });
+      }
+      return Reflect.apply(target, self, args);
+    } });
+  });
+  try {
+    let caught: unknown;
+    await assert.rejects(new PgSecurityBarrier(pool).acquire(actor,
+      { targetTenantId: 'A', resource: 'reports', action: 'read' }, 'READ', authorize), error => {
+        caught = error;
+        return error instanceof Error && error.message === 'commit-response-lost';
+      });
+    const info = getPermitAcquireFailure(caught);
+    assert.ok(info?.effectId);
+    assert.equal(info?.registrationAttempted, true);
+    assert.equal((await pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [info!.effectId])).rows[0]!.state, 'STARTED');
+    await fixture.pool.query('DELETE FROM foundation.security_effect WHERE id=$1', [info!.effectId]);
+  } finally { await pool.end(); }
+});
 
 test('pending security intent is committed before timeout and blocks new permits', async () => {
   const lease = await barrier.acquire(actor, { targetTenantId: 'A', resource: 'reports', action: 'read' }, 'READ', authorize);
