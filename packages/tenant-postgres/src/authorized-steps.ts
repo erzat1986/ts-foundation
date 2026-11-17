@@ -1,7 +1,7 @@
 import type { BusinessScope, TenantContext, TenantErrorCode } from '@ts-foundation/tenant-core';
 import { TenantError } from '@ts-foundation/tenant-core';
 import type { AuthorizedOperationContext, PgBusinessPermitService } from './business-permit.js';
-import { getAuthorizedOperationFailure } from './business-permit.js';
+import { getAuthorizedOperationFailure } from './operation-failure.js';
 import { getPermitAcquireFailure } from './security-barrier.js';
 
 export interface AuthorizedStepContext extends AuthorizedOperationContext { readonly stepIndex: number; }
