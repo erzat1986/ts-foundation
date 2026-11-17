@@ -151,6 +151,14 @@ test('runner honors exact step budget and rejects malformed results without clai
     step: async () => { calls.count++; return { done: false }; }, });
   assert.deepEqual(limited, { status: 'LIMIT_REACHED', steps: 2 });
   assert.equal(calls.count, 2);
+  let finalStepCalls = 0;
+  const finalStep = await permits.runAuthorizedSteps({ actor, scope: { ...scope, targetTenantId: budgetTenant }, kind: 'WRITE', maxSteps: 2,
+    step: async ({ stepIndex }) => {
+      finalStepCalls++;
+      return stepIndex === 1 ? { done: true as const, value: 'last-budget-step' } : { done: false as const };
+    }, });
+  assert.deepEqual(finalStep, { status: 'COMPLETED', steps: 2, value: 'last-budget-step' });
+  assert.equal(finalStepCalls, 2);
 
   const malformedResults: unknown[] = [null, {}, { done: 'yes', value: 1 }, { done: true }, { done: false, extra: true }];
   for (const malformedResult of malformedResults) {
@@ -194,6 +202,7 @@ test('invalid step limits are rejected before any callback or effect registratio
   ]) {
     await assert.rejects(permits.runAuthorizedSteps({ ...options, actor, scope, step: async () => ({ done: true, value: undefined }) } as never), /INVALID_INPUT/);
   }
+  await assert.rejects(permits.runAuthorizedSteps({ actor, scope, kind: 'WRITE', maxSteps: 1, step: null } as never), /INVALID_INPUT/);
   assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.security_effect')).rows[0]!.n, before);
   const upperBoundary = await permits.runAuthorizedSteps({ actor, scope, kind: 'WRITE', maxSteps: 1000, stepTimeoutMs: 30_000,
     step: async () => ({ done: true, value: undefined }), });
