@@ -7,28 +7,14 @@ import { PgSecurityBarrier } from './security-barrier.js';
 import { authorizeBusinessPermit } from './business-authorization.js';
 import { runAuthorizedSteps as runSteps } from './authorized-steps.js';
 import type { AuthorizedStepsOptions, AuthorizedStepsResult } from './authorized-steps.js';
+import { attachAuthorizedOperationFailure } from './operation-failure.js';
+import type { AuthorizedOperationOutcome, AuthorizedOperationPhase, AuthorizedOperationReason } from './operation-failure.js';
 
 export interface AuthorizedOperationContext {
   readonly effectId: string;
   readonly signal: AbortSignal;
 }
 export interface AuthorizedOperationOptions { readonly timeoutMs?: number; readonly signal?: AbortSignal; }
-export type AuthorizedOperationPhase = 'ACQUIRE' | 'EXECUTE' | 'COMPLETE' | 'RELEASE';
-export type AuthorizedOperationOutcome = 'NOT_STARTED' | 'FAILED' | 'UNKNOWN' | 'SUCCEEDED';
-export type AuthorizedOperationReason = 'ERROR' | 'CANCELLED' | 'DEADLINE';
-export interface AuthorizedOperationFailure {
-  readonly effectId: string | null;
-  readonly cause: unknown;
-  readonly phase: AuthorizedOperationPhase;
-  readonly outcome: AuthorizedOperationOutcome;
-  readonly cleanupErrors: readonly unknown[];
-  readonly reason?: AuthorizedOperationReason;
-}
-const operationFailures = new WeakMap<object, AuthorizedOperationFailure>();
-export function getAuthorizedOperationFailure(error: unknown): AuthorizedOperationFailure | undefined {
-  return error !== null && (typeof error === 'object' || typeof error === 'function')
-    ? operationFailures.get(error as object) : undefined;
-}
 export type EffectResolution = 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
 export interface ExternalEffectAdapter {
   readonly providerId: string;
@@ -79,7 +65,7 @@ export class PgBusinessPermitService {
     } catch (error) {
       const registration = getPermitAcquireFailure(error)?.registrationAttempted ?? false;
       if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
-        operationFailures.set(error as object, { effectId: getPermitAcquireFailure(error)?.effectId ?? null, cause: error, phase: 'ACQUIRE', outcome: registration ? 'UNKNOWN' : 'NOT_STARTED', cleanupErrors: [] });
+        attachAuthorizedOperationFailure(error, { effectId: getPermitAcquireFailure(error)?.effectId ?? null, cause: error, phase: 'ACQUIRE', outcome: registration ? 'UNKNOWN' : 'NOT_STARTED', cleanupErrors: [] });
       }
       throw error;
     }
@@ -150,7 +136,7 @@ export class PgBusinessPermitService {
     }
     if (hasFailure) {
       if (failure !== null && (typeof failure === 'object' || typeof failure === 'function')) {
-        operationFailures.set(failure as object, { effectId: lease.effectId, cause: primaryCause, phase: failurePhase, outcome, cleanupErrors, ...(reason !== 'ERROR' ? { reason } : {}) });
+        attachAuthorizedOperationFailure(failure, { effectId: lease.effectId, cause: primaryCause, phase: failurePhase, outcome, cleanupErrors, ...(reason !== 'ERROR' ? { reason } : {}) });
       }
       throw failure;
     }
