@@ -432,5 +432,3 @@ test('effective config HTTP route reports nearest source and CLEAR stops lower-l
   assert.deepEqual(await readBanner().then(value => [value['value'], value['sourceScope'], value['inheritancePath']]),
     ['platform', 'PLATFORM', [seedA.tenantId, configParentId, configGrandId]]);
 });
-
-\n

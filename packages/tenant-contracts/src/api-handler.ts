@@ -189,5 +189,3 @@ export async function dispatchTenantApi<Actor>(request: TenantApiHttpRequest<Act
     return normalizeTenantApiError(error, request.requestId);
   }
 }
-
-\n

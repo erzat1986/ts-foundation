@@ -257,5 +257,3 @@ function TenantLink({ to, children }: { readonly to: string; readonly children: 
 function NotFound() {
   return <section className="tenant-card"><h1>找不到此页面</h1><p>请检查地址，或从主导航选择页面。</p></section>;
 }
-
-\n

@@ -54,7 +54,7 @@ export class PgRoutePublisher {
       'SELECT id,source_id,version FROM foundation.data_route WHERE binding_id=$1', [binding.id],
     )).rows[0];
     if (stored?.version !== expectedVersion) throw new TenantError('VERSION_CONFLICT');
-    // 切换物理库需要 M11 的停写、复制校验和切换流程。
+    // 物理库切换必须经受控租户迁移流程完成停写、复制与校验，再切换路由。 / Physical database changes must use the controlled tenant migration flow to quiesce writes, copy and verify data, then switch the route.
     if (stored && stored.source_id !== source.id) throw new TenantError('CONFLICT');
     const routeId = stored?.id ?? randomUUID();
     const version = (stored?.version ?? 0) + 1;

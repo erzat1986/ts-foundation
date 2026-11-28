@@ -194,6 +194,18 @@ test('public documentation contains none of the selected private markers or comm
   assert.deepEqual(findings, []);
 });
 
+test('root READMEs describe reproducible checks without stale unversioned pass claims', () => {
+  const english = readFileSync(resolve(root, 'README.md'), 'utf8');
+  const chinese = readFileSync(resolve(root, 'README.zh-CN.md'), 'utf8');
+
+  assert.match(english, /Run `npm run gate` against the exact checkout you plan to use\. It runs the foundation checks, HTTP and workflow suites, browser tests against a disposable Nest\/PostgreSQL host, and the AI integration suite\./);
+  assert.match(chinese, /请在准备使用的确切代码版本上运行 `npm run gate`。该命令会运行基础门禁、HTTP 和 workflow 测试、一次性 Nest\/PostgreSQL 宿主的浏览器测试，以及 AI 集成测试。/);
+  assert.doesNotMatch(english, /On 2026-11-28, `npm run gate` passed/);
+  assert.doesNotMatch(chinese, /2026-11-28，`npm run gate`通过/);
+  assert.doesNotMatch(english, /final manual review of the current diff is in progress/i);
+  assert.doesNotMatch(chinese, /当前代码差异仍在进行最终人工复核/);
+});
+
 test('public documentation policy detects representative secret and private-path formats', () => {
   const samples = [
     ['classic token', `ghp_${'x'.repeat(20)}`],
@@ -266,8 +278,8 @@ test('public status documents bounded independent template validation without ge
     const text = readFileSync(resolve(root, file), 'utf8');
     assert.doesNotMatch(text, /clean-host integration has not yet been validated|本次改动的命令和结果尚未验证/);
   }
-  assert.match(readFileSync(resolve(root, 'README.md'), 'utf8'), /This evidence covers the documented template path, not arbitrary applications/);
-  assert.match(readFileSync(resolve(root, 'README.zh-CN.md'), 'utf8'), /该结果只覆盖文档所述的模板接入路径，不代表任意应用都已兼容/);
+  assert.match(readFileSync(resolve(root, 'README.md'), 'utf8'), /separate blank-host checks described in the example guide cover that documented template path; they do not establish compatibility with arbitrary applications/i);
+  assert.match(readFileSync(resolve(root, 'README.zh-CN.md'), 'utf8'), /示例指南中记录的空白宿主检查只覆盖文档所述的模板接入路径，不能据此推断任意应用都已兼容/);
   assert.match(readFileSync(resolve(root, 'examples/nest-postgres/README.md'), 'utf8'), /The repository example integration passed for this change set/);
   assert.match(readFileSync(resolve(root, 'examples/nest-postgres/README.zh-CN.md'), 'utf8'), /仓库示例集成已通过本次变更的验证/);
 });

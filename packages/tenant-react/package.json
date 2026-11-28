@@ -1,5 +1,10 @@
 {
   "name": "@ts-foundation/tenant-react",
+  "description": "Embeddable React tenant administration UI for applications using ts-foundation APIs.",
+  "keywords": ["typescript", "multi-tenant", "tenant-management", "react", "react-router", "admin-ui"],
+  "repository": { "type": "git", "url": "https://github.com/erzat1986/ts-foundation.git", "directory": "packages/tenant-react" },
+  "homepage": "https://github.com/erzat1986/ts-foundation/blob/main/packages/tenant-react/README.md",
+  "bugs": { "url": "https://github.com/erzat1986/ts-foundation/issues" },
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",
@@ -13,6 +18,7 @@
   },
   "engines": { "node": ">=22" },
   "peerDependencies": {
+    "@types/react": ">=19 <20",
     "react": ">=19 <20",
     "react-dom": ">=19 <20",
     "react-router": ">=7 <8"

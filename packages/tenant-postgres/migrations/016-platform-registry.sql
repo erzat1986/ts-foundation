@@ -136,5 +136,3 @@ BEGIN
 END $$;
 CREATE TRIGGER registry_node_state_guard BEFORE UPDATE OF state ON foundation.registry_node
 FOR EACH ROW EXECUTE FUNCTION foundation.guard_registry_node_state();
-
-\n

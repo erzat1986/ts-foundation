@@ -1,5 +1,10 @@
 {
   "name": "@ts-foundation/tenant-postgres",
+  "description": "PostgreSQL persistence, migrations, and workflow providers for ts-foundation tenant modules.",
+  "keywords": ["typescript", "multi-tenant", "tenant-management", "postgresql", "persistence", "database-migrations"],
+  "repository": { "type": "git", "url": "https://github.com/erzat1986/ts-foundation.git", "directory": "packages/tenant-postgres" },
+  "homepage": "https://github.com/erzat1986/ts-foundation/blob/main/packages/tenant-postgres/README.md",
+  "bugs": { "url": "https://github.com/erzat1986/ts-foundation/issues" },
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",
@@ -21,6 +26,7 @@
     "@ts-foundation/tenant-contracts": "0.0.0",
     "@ts-foundation/tenant-core": "0.0.0",
     "@ts-foundation/tenant-runtime-node": "0.0.0",
+    "@types/pg": "8.23.1",
     "pg": "8.23.1"
   }
 }

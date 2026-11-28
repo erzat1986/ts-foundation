@@ -120,5 +120,3 @@ export type PurgeEffectOutcome =
   | { readonly status: 'CONFIRMED'; readonly receiptReference: string }
   | { readonly status: 'FAILED_NO_EFFECT' }
   | { readonly status: 'UNKNOWN' };
-
-\n

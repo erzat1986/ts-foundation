@@ -93,5 +93,3 @@ function singleValueHeaders(headers: FastifyRequest['headers'], rawHeaders: read
   }
   return normalized;
 }
-
-\n

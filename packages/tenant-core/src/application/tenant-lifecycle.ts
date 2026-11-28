@@ -420,5 +420,3 @@ async function emit(tx: TenantLifecycleTransactionScope,
     type, payload: { tenantId: tenant.id, localState: type === 'tenant.purge.requested' ? 'PURGING' : tenant.localState, version: tenant.version,
       ...(workflowId ? { workflowId } : {}) }, occurredAt });
 }
-
-\n

@@ -1,5 +1,10 @@
 {
   "name": "@ts-foundation/tenant-nestjs",
+  "description": "NestJS HTTP adapter for the framework-neutral ts-foundation tenant core.",
+  "keywords": ["typescript", "multi-tenant", "tenant-management", "nestjs", "nest-adapter", "http-api"],
+  "repository": { "type": "git", "url": "https://github.com/erzat1986/ts-foundation.git", "directory": "packages/tenant-nestjs" },
+  "homepage": "https://github.com/erzat1986/ts-foundation/blob/main/packages/tenant-nestjs/README.md",
+  "bugs": { "url": "https://github.com/erzat1986/ts-foundation/issues" },
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",

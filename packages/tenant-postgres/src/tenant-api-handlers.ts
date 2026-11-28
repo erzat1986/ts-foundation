@@ -890,5 +890,3 @@ function lifecycleIdempotency(operation: 'activate' | 'deactivate' | 'archive' |
   const canonical = JSON.stringify({ version: 1, operation, tenantId, expectedVersion, ...details });
   return { key, inputHash: createHash('sha256').update(canonical, 'utf8').digest('hex') };
 }
-
-\n

@@ -1,5 +1,10 @@
 {
   "name": "@ts-foundation/tenant-contracts",
+  "description": "Framework-neutral tenant schemas, API contracts, OpenAPI documents, and TypeScript client.",
+  "keywords": ["typescript", "multi-tenant", "tenant-management", "openapi", "schema", "api-client", "zod"],
+  "repository": { "type": "git", "url": "https://github.com/erzat1986/ts-foundation.git", "directory": "packages/tenant-contracts" },
+  "homepage": "https://github.com/erzat1986/ts-foundation/blob/main/packages/tenant-contracts/README.md",
+  "bugs": { "url": "https://github.com/erzat1986/ts-foundation/issues" },
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",

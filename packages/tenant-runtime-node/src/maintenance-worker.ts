@@ -66,5 +66,3 @@ function isValidLease(value: unknown): value is TenantPurgeLease {
   return isIdentifier(lease.id) && isIdentifier(lease.owner)
     && Number.isSafeInteger(lease.attempt) && Number(lease.attempt) > 0;
 }
-
-\n

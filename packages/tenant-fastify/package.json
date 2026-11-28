@@ -1,5 +1,10 @@
 {
   "name": "@ts-foundation/tenant-fastify",
+  "description": "Fastify HTTP adapter for the framework-neutral ts-foundation tenant core.",
+  "keywords": ["typescript", "multi-tenant", "tenant-management", "fastify", "fastify-plugin", "http-api"],
+  "repository": { "type": "git", "url": "https://github.com/erzat1986/ts-foundation.git", "directory": "packages/tenant-fastify" },
+  "homepage": "https://github.com/erzat1986/ts-foundation/blob/main/packages/tenant-fastify/README.md",
+  "bugs": { "url": "https://github.com/erzat1986/ts-foundation/issues" },
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",

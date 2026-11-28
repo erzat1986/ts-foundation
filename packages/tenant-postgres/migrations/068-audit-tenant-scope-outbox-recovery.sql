@@ -67,5 +67,3 @@ END
 $trigger$;
 CREATE TRIGGER outbox_audit_tenant_scope_capture AFTER INSERT ON foundation.outbox
   FOR EACH ROW EXECUTE FUNCTION foundation.capture_outbox_audit_tenant_scope();
-
-\n

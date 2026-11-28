@@ -145,5 +145,3 @@ test('Nest API enforces cookie identity, tenant authorization, and sign-out revo
     assert.equal(revoked.status, 401);
   } finally { await host.close(); }
 });
-
-\n

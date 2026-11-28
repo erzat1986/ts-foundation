@@ -60,7 +60,7 @@ The Chinese guide is available at [NestJS + PostgreSQL 多租户示例](examples
 
 ## Status
 
-On 2026-11-28, `npm run gate` passed, including the local Nest/PostgreSQL example host and 19 browser checks. A separate blank NestJS + PostgreSQL host, built from the public template and locally generated package tarballs, also passed strict NodeNext type-checking and HTTP checks for tenant authorization, same-ID row isolation, configuration inheritance and CLEAR, and background-job credential freshness. This evidence covers the documented template path, not arbitrary applications. Automated code review has completed; final manual review of the current diff is in progress.
+Run `npm run gate` against the exact checkout you plan to use. It runs the foundation checks, HTTP and workflow suites, browser tests against a disposable Nest/PostgreSQL host, and the AI integration suite. The separate blank-host checks described in the example guide cover that documented template path; they do not establish compatibility with arbitrary applications.
 
 | Release state | Details |
 | --- | --- |

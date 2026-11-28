@@ -1,5 +1,10 @@
 {
   "name": "@ts-foundation/tenant-core",
+  "description": "Framework-independent tenant rules and application services for multi-tenant systems.",
+  "keywords": ["typescript", "multi-tenant", "tenant-management", "tenant-core", "authorization", "tenant-hierarchy"],
+  "repository": { "type": "git", "url": "https://github.com/erzat1986/ts-foundation.git", "directory": "packages/tenant-core" },
+  "homepage": "https://github.com/erzat1986/ts-foundation/blob/main/packages/tenant-core/README.md",
+  "bugs": { "url": "https://github.com/erzat1986/ts-foundation/issues" },
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",

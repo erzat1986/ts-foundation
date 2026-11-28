@@ -1,5 +1,10 @@
 {
   "name": "@ts-foundation/tenant-runtime-node",
+  "description": "Node.js trusted context propagation and worker helpers for tenant-aware applications.",
+  "keywords": ["typescript", "nodejs", "multi-tenant", "tenant-context", "worker", "runtime"],
+  "repository": { "type": "git", "url": "https://github.com/erzat1986/ts-foundation.git", "directory": "packages/tenant-runtime-node" },
+  "homepage": "https://github.com/erzat1986/ts-foundation/blob/main/packages/tenant-runtime-node/README.md",
+  "bugs": { "url": "https://github.com/erzat1986/ts-foundation/issues" },
   "version": "0.0.0",
   "type": "module",
   "license": "MIT",
