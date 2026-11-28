@@ -1,5 +1,5 @@
 import { z } from 'zod';
-const id = z.string().min(1).max(128);
+const id = z.string().trim().min(1).max(128);
 const name = z.string().trim().min(1).max(200);
 const version = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 export const tenantCreateSchema = z.strictObject({

@@ -1,7 +1,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
-import { PgAccessGrantAdministrationService, PgBusinessPermitService, PgSessionIdentityAdapter } from '@ts-foundation/tenant-postgres';
+import { PgAccessGrantAdministrationService, PgBusinessPermitService, PgSessionIdentityAdapter, PgTenantJobQueryService, createTenantAccessGrantApiHandlers } from '@ts-foundation/tenant-postgres';
+import type { PgAccessGrantIssuanceService } from '@ts-foundation/tenant-postgres';
 import { createPgFixture } from './fixture.js';
 
 const fixture = await createPgFixture();
@@ -26,6 +27,7 @@ async function addGrant(id: string, actions: string[] = ['read']) {
     [id, actions],
   );
 }
+const issuanceStub = { issueGrant: async () => { throw new Error('unused in revoke tests'); } } as unknown as PgAccessGrantIssuanceService;
 
 test('single grant revocation is precise, waits for unresolved effects, and resumes exactly once', async () => {
   await addGrant('grant-revoke-target');
@@ -45,9 +47,21 @@ test('single grant revocation is precise, waits for unresolved effects, and resu
   assert.equal(effect.status, 'UNKNOWN');
 
   const grants = new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 100 });
-  const pending = await grants.revokeGrant(actor.context, 'grant-revoke-target');
-  assert.equal(pending.status, 'PENDING');
-  assert.equal((await fixture.pool.query('SELECT kind,target_id,expected_version,state FROM foundation.security_intent WHERE id=$1', [pending.intentId])).rows[0].kind, 'GRANT');
+  const api = createTenantAccessGrantApiHandlers(issuanceStub, grants);
+  const pendingResponse = await api.delete_api_v1_tenants_tenantId_access_grants_recordId_({
+    operationId: 'delete_api_v1_tenants_tenantId_access_grants_recordId_', actor: actor.context, requestId: 'grant-delete-pending-request',
+    path: { tenantId: 'grant-tenant', recordId: 'grant-revoke-target' }, query: {}, headers: { 'If-Match': '"1"' },
+  });
+  assert.equal(pendingResponse.status, 202);
+  const pending = pendingResponse.body as { readonly id: string; readonly state: string; readonly requestId: string };
+  assert.equal(pending.state, 'PENDING');
+  assert.equal(pending.requestId, 'grant-delete-pending-request');
+  const storedIntent = (await fixture.pool.query('SELECT kind,target_id,expected_version,state,request_id FROM foundation.security_intent WHERE id=$1', [pending.id])).rows[0];
+  assert.equal(storedIntent.kind,'GRANT');
+  assert.equal(storedIntent.request_id,'grant-delete-pending-request');
+  const job = await new PgTenantJobQueryService(fixture.pool).get(actor.context,pending.id);
+  assert.equal(job.requestId,'grant-delete-pending-request');
+  assert.equal(job.type,'GRANT_REVOKE');
 
   // 待撤 grant 被屏蔽，但同目标的独立有效 grant仍可单独提供许可。
   assert.equal(await permits.runAuthorizedOperation(recipient.context, scope, 'READ', async () => 'alternative grant'), 'alternative grant');
@@ -57,13 +71,36 @@ test('single grant revocation is precise, waits for unresolved effects, and resu
   resolution = 'SUCCEEDED';
   assert.equal((await permits.reconcileEffect(effect.effectId)).status, 'SUCCEEDED');
   assert.equal(executions, 1);
-  const resumed = await new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).resumeRevokeGrant(actor.context, pending.intentId);
+  const resumed = await new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).resumeRevokeGrant(actor.context, pending.id);
   assert.equal(resumed.status, 'COMPLETE');
   assert.equal((await fixture.pool.query("SELECT state,version FROM foundation.access_grant WHERE id='grant-revoke-target'")).rows[0].state, 'REVOKED');
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.audit WHERE aggregate_id='grant:grant-revoke-target' AND action='business-grant.revoke'")).rows[0].n, 1);
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.outbox WHERE aggregate_id='grant:grant-revoke-target' AND type='business-grant.revoke'")).rows[0].n, 1);
-  assert.equal((await new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).resumeRevokeGrant(actor.context, pending.intentId)).status, 'COMPLETE');
+  assert.equal((await new PgAccessGrantAdministrationService(fixture.pool, { lockTimeoutMs: 100 }).resumeRevokeGrant(actor.context, pending.id)).status, 'COMPLETE');
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.audit WHERE aggregate_id='grant:grant-revoke-target' AND action='business-grant.revoke'")).rows[0].n, 1);
+});
+
+test('DELETE access-grant enforces strong If-Match and path tenant before returning the safe DTO', async () => {
+  await addGrant('grant-api-delete');
+  const grants = new PgAccessGrantAdministrationService(fixture.pool);
+  const handler = createTenantAccessGrantApiHandlers(issuanceStub, grants).delete_api_v1_tenants_tenantId_access_grants_recordId_;
+  const invoke = (tenantId: string, ifMatch: string) => handler({
+    operationId: 'delete_api_v1_tenants_tenantId_access_grants_recordId_', actor: actor.context, requestId: 'grant-delete-api-request',
+    path: { tenantId, recordId: 'grant-api-delete' }, query: {}, headers: { 'If-Match': ifMatch },
+  });
+  await assert.rejects(invoke('grant-tenant', '"2"'), /VERSION_CONFLICT/);
+  await assert.rejects(invoke('other-tenant', '"1"'), /NOT_FOUND/);
+  await assert.rejects(invoke('grant-tenant', 'W/"1"'), /INVALID_INPUT/);
+  const response = await invoke('grant-tenant', '"1"');
+  assert.equal(response.status, 200);
+  const dto = response.body as Record<string, unknown>;
+  assert.deepEqual(Object.keys(dto).sort(), ['actions','expiresAt','id','includeDescendants','resource','state','subjectId','targetTenantId','version']);
+  assert.equal(dto.id, 'grant-api-delete');
+  assert.equal(dto.subjectId, 'grant-recipient');
+  assert.equal(dto.targetTenantId, 'grant-tenant');
+  assert.equal(dto.state, 'REVOKED');
+  assert.equal(dto.version, 2);
+  assert.equal('secretRef' in dto, false);
 });
 
 test('grant revocation requires the exact grant:revoke management action and creates no intent on denial', async () => {

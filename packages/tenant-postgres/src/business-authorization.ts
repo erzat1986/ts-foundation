@@ -30,7 +30,8 @@ export async function authorizeBusinessPermit(
        FROM foundation.tenant_closure c
        JOIN foundation.tenant t ON t.id=c.ancestor_id
       WHERE c.descendant_id=$1
-      ORDER BY c.depth ASC`,
+      ORDER BY c.depth ASC
+      FOR SHARE OF t`,
     [scope.targetTenantId],
   );
   if (!lineage.rows.some(row => row.id === scope.targetTenantId)) throw new TenantError('NOT_FOUND');

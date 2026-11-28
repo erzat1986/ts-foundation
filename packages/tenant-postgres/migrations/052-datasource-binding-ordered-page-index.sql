@@ -1,0 +1,2 @@
+-- The populated-table index is built in the standalone 052z migration so
+-- deployment does not hold a write-blocking lock for the duration of the build.

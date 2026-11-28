@@ -3,6 +3,7 @@ import { Pool } from 'pg';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
+import { TenantError } from '@ts-foundation/tenant-core';
 import { getPermitAcquireFailure, PgSecurityBarrier } from '../../packages/tenant-postgres/src/security-barrier.js';
 import { createPgFixture } from './fixture.js';
 const fixture = await createPgFixture();
@@ -39,6 +40,26 @@ test('permit acquire error reports effect registration uncertainty after commit 
     assert.equal((await pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [info!.effectId])).rows[0]!.state, 'STARTED');
     await fixture.pool.query('DELETE FROM foundation.security_effect WHERE id=$1', [info!.effectId]);
   } finally { await pool.end(); }
+});
+
+test('a move intent without a validated command snapshot is rejected before persistence', async () => {
+  const count = async () => (await fixture.pool.query(
+    "SELECT count(*)::int AS n FROM foundation.security_intent WHERE target_id='A'",
+  )).rows[0]?.n;
+  const before = await count();
+  let callbackCalled = false;
+  await assert.rejects(barrier.prepare(actor, { kind: 'TENANT', targetId: 'A', expectedVersion: 1 },
+    async () => {}, async () => { callbackCalled = true; }), { code: 'INVALID_INPUT' });
+  assert.equal(callbackCalled, false);
+  assert.equal(await count(), before);
+});
+
+test('membership subject IDs over the persistent limit are rejected before authorization', async () => {
+  let authorizeCalled = false;
+  await assert.rejects(barrier.prepare(actor, {
+    kind: 'MEMBERSHIP', targetId: 'A', subjectId: 's'.repeat(129), expectedVersion: 1,
+  }, async () => { authorizeCalled = true; }), { code: 'INVALID_INPUT' });
+  assert.equal(authorizeCalled, false);
 });
 
 test('pending security intent is committed before timeout and blocks new permits', async () => {
@@ -83,9 +104,15 @@ test('WRITE_FROZEN permits reads only, while ALL_FROZEN also blocks reads', asyn
   await fixture.pool.query("UPDATE foundation.security_freeze SET mode='ALL_FROZEN' WHERE tenant_id='D'");
   await assert.rejects(barrier.acquire(actor, scope, 'READ', check), /TENANT_FROZEN/);
 });
+
+test('security freezes require an existing tenant even when no migration owns the freeze', async () => {
+  await assert.rejects(fixture.pool.query(
+    "INSERT INTO foundation.security_freeze(tenant_id,mode) VALUES('missing-freeze-tenant','WRITE_FROZEN')"),
+  (error: unknown) => typeof error === 'object' && error !== null && 'code' in error && error.code === '23503');
+});
 test('lost mutation authority retains a durable blocked intent', async () => {
   const ticket = await barrier.prepare(actor, { kind: 'TENANT', targetId: 'E', expectedVersion: 1 }, async () => {});
-  await assert.rejects(barrier.finish(actor, ticket.id, async () => { throw new Error('FORBIDDEN'); }, async () => { assert.fail('must not mutate'); }), /FORBIDDEN/);
+  await assert.rejects(barrier.finish(actor, ticket.id, async () => { throw new TenantError('FORBIDDEN'); }, async () => { assert.fail('must not mutate'); }), /FORBIDDEN/);
   assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_intent WHERE id=$1', [ticket.id])).rows[0].state, 'BLOCKED_AUTH');
   await assert.rejects(barrier.acquire(actor, { targetTenantId: 'E', resource: 'reports', action: 'read' }, 'READ', async () => ({ ancestorIds: ['E'], grantIds: [], treeVersion: 1, routeVersion: null })), /SECURITY_PENDING/);
 });
@@ -177,10 +204,15 @@ test('stale expected version is centrally rejected even if authorization allows 
   assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_intent WHERE id=$1',[ticket.id])).rows[0].state,'CONFLICT');
 });
 
-test('completed intent replay rechecks current authority without changing the completed state', async () => {
+test('completed intent replay returns terminal status without reauthorizing or mutating', async () => {
   const ticket = await barrier.prepare(actor, { kind: 'TENANT',targetId: 'A',expectedVersion: 1 }, async () => {});
   await barrier.finish(actor,ticket.id,async () => {},async () => {});
-  await assert.rejects(barrier.finish(actor,ticket.id,async () => { throw new Error('FORBIDDEN'); },async () => {}), /FORBIDDEN/);
+  let authorizeCalled = false;
+  let mutateCalled = false;
+  const status = await barrier.finish(actor,ticket.id,async () => { authorizeCalled = true; throw new Error('FORBIDDEN'); },async () => { mutateCalled = true; });
+  assert.equal(status, 'COMPLETE');
+  assert.equal(authorizeCalled, false);
+  assert.equal(mutateCalled, false);
   assert.equal((await fixture.pool.query('SELECT state FROM foundation.security_intent WHERE id=$1',[ticket.id])).rows[0].state,'COMPLETE');
 });
 test('transaction-bound query callbacks cannot escape their authorization or mutation phase', async () => {

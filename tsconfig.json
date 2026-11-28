@@ -12,6 +12,15 @@
     },
     {
       "path": "packages/tenant-runtime-node"
+    },
+    {
+      "path": "packages/tenant-nestjs"
+    },
+    {
+      "path": "packages/tenant-fastify"
+    },
+    {
+      "path": "packages/tenant-react"
     }
   ]
 }

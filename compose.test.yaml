@@ -2,11 +2,11 @@
 services:
   postgres:
     image: postgres@sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac
+    ports:
+      - "127.0.0.1::5432"
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
       POSTGRES_DB: foundation_test
-    ports:
-      - '127.0.0.1::5432'
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U postgres -d foundation_test']
       interval: 1s

@@ -1,6 +1,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
+import { Pool, type PoolClient } from 'pg';
 import {
   PgAccessGrantAdministrationService,
   PgBusinessPermitService,
@@ -26,6 +28,87 @@ await fixture.pool.query(
   "INSERT INTO foundation.tenant(id,name,local_state,provisioning_state,isolation_mode,version) VALUES ('race-tenant','Race Tenant','ACTIVE','READY','SHARED',1)",
 );
 await fixture.pool.query("INSERT INTO foundation.tenant_closure(ancestor_id,descendant_id,depth) VALUES ('race-tenant','race-tenant',0)");
+
+test('T14 revocation fences new writes and sends while allowing an in-flight write and reconciling a sent effect', async () => {
+  const suffix = randomUUID();
+  const adminSubject = `t14-admin-${suffix}`;
+  const targetSubject = `t14-target-${suffix}`;
+  const admin = await issueActor(adminSubject);
+  const target = await issueActor(targetSubject);
+  await fixture.pool.query(
+    'INSERT INTO foundation.administrator(id,subject_id,scope_type,scope_tenant_id,actions,is_owner,state,version) VALUES($1,$2,\'PLATFORM\',NULL,ARRAY[\'*\'],true,\'ACTIVE\',1)',
+    [`t14-admin-grant-${suffix}`, adminSubject],
+  );
+  await fixture.pool.query(
+    'INSERT INTO foundation.membership(tenant_id,subject_id,state,version) VALUES(\'race-tenant\',$1,\'ACTIVE\',1)', [targetSubject],
+  );
+  await fixture.pool.query(
+    `INSERT INTO foundation.access_grant(id,subject_id,target_tenant_id,resource,actions,include_descendants,valid_from,expires_at,state,version,issued_by)
+      VALUES($1,$2,'race-tenant','reports',ARRAY['write','send'],false,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour','ACTIVE',1,$3)`,
+    [`t14-grant-${suffix}`, targetSubject, adminSubject],
+  );
+  await fixture.pool.query(`CREATE TABLE IF NOT EXISTS public.t14_write_probe (id text PRIMARY KEY, subject_id text NOT NULL)`);
+
+  let releaseWrite!: () => void;
+  let releaseSend!: () => void;
+  let markWriteStarted!: () => void;
+  let markSendStarted!: () => void;
+  const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+  const writeStarted = new Promise<void>(resolve => { markWriteStarted = resolve; });
+  const sendStarted = new Promise<void>(resolve => { markSendStarted = resolve; });
+  let sendExecutions = 0;
+  let resolveCalls = 0;
+  let resolution: 'SUCCEEDED' | 'UNKNOWN' = 'UNKNOWN';
+  const permits = new PgBusinessPermitService(fixture.pool, { lockTimeoutMs: 100, effectAdapters: [{
+    providerId: `t14-provider-${suffix}`,
+    async execute({ effectId }) {
+      sendExecutions++;
+      markSendStarted();
+      await sendGate;
+      return { receiptReference: `receipt:${effectId}` };
+    },
+    async resolve() { resolveCalls++; return resolution; },
+  }] });
+  const writeScope = { targetTenantId: 'race-tenant', resource: 'reports', action: 'write' };
+  const sendScope = { targetTenantId: 'race-tenant', resource: 'reports', action: 'send' };
+  const write = permits.runAuthorizedOperation(target, writeScope, 'WRITE', async () => {
+    markWriteStarted();
+    await writeGate;
+    await fixture.pool.query('INSERT INTO public.t14_write_probe(id,subject_id) VALUES($1,$2)', [`t14-write-${suffix}`, targetSubject]);
+    return 'committed';
+  });
+  const send = permits.runAuthorizedEffect(target, sendScope, `t14-provider-${suffix}`);
+  await Promise.all([writeStarted, sendStarted]);
+
+  const membership = new PgMembershipService(fixture.pool, { lockTimeoutMs: 100 });
+  const revoke = await membership.removeMember(admin, 'race-tenant', targetSubject);
+  assert.equal(revoke.status, 'PENDING', 'revocation cannot report completion while earlier permits are held');
+  assert.ok(revoke.intentId);
+  await assert.rejects(permits.runAuthorizedOperation(target, writeScope, 'WRITE', async () => {
+    throw new Error('write started after revocation intent');
+  }), /FORBIDDEN|SECURITY_PENDING/);
+  await assert.rejects(permits.runAuthorizedEffect(target, sendScope, `t14-provider-${suffix}`), /FORBIDDEN|SECURITY_PENDING/);
+  assert.equal(sendExecutions, 1, 'a send after the intent must be rejected before provider execution');
+
+  releaseWrite();
+  assert.equal(await write, 'committed');
+  assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM public.t14_write_probe WHERE id=$1', [`t14-write-${suffix}`])).rows[0]!.n, 1,
+    'a write that acquired its permit before the revocation intent may finish');
+  releaseSend();
+  const unknown = await send;
+  assert.equal(unknown.status, 'UNKNOWN', 'a sent request without a confirmed receipt remains unresolved');
+  assert.equal(sendExecutions, 1);
+  assert.equal(resolveCalls, 1);
+  assert.equal((await membership.resumeRemoveMember(admin, revoke.intentId)).status, 'PENDING');
+
+  resolution = 'SUCCEEDED';
+  assert.equal((await permits.reconcileEffect(unknown.effectId)).status, 'SUCCEEDED');
+  assert.equal(sendExecutions, 1, 'reconciliation must query the same request, never resend it');
+  assert.equal((await membership.resumeRemoveMember(admin, revoke.intentId)).status, 'COMPLETE');
+  await assert.rejects(permits.runAuthorizedEffect(target, sendScope, `t14-provider-${suffix}`), /FORBIDDEN/);
+  assert.equal(sendExecutions, 1, 'no new send is accepted after revocation completes');
+});
 
 test('membership and exact grant revocations share an unknown effect barrier and resume independently', async () => {
   const actor = await issueActor('race-platform-admin');
@@ -119,7 +202,7 @@ test('membership and exact grant revocations share an unknown effect barrier and
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.outbox WHERE aggregate_id='grant:race-target-grant' AND type='business-grant.revoke'")).rows[0].n, 1);
 });
 
-test('session, membership, and exact grant revocations coordinate around one unknown effect', async () => {
+test('session, membership, and exact grant revocations coordinate after control-connection loss', async t => {
   await sessions.registerSubject('race-three-admin');
   const actorToken = await sessions.issueSession('race-three-admin', 60_000);
   const actor = await contexts.create(actorToken, 'race-tenant');
@@ -138,13 +221,20 @@ test('session, membership, and exact grant revocations coordinate around one unk
   assert.notEqual(effectActor.sessionRef, actor.sessionRef);
   let resolution: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN' = 'UNKNOWN';
   let executions = 0;
-  const permits = new PgBusinessPermitService(fixture.pool, {
+  const controlPool = new Pool({ ...fixture.pool.options, max: 1 });
+  t.after(() => controlPool.end());
+  let controlClient: PoolClient | undefined;
+  controlPool.on('connect', client => { controlClient = client; });
+  const permits = new PgBusinessPermitService(controlPool, {
     lockTimeoutMs: 100,
     effectAdapters: [{
       providerId: 'race-three-provider',
-      async execute() {
+      async execute({ signal }) {
         executions++;
-        return { receiptReference: 'race-three-provider-receipt' };
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('provider observed permit control connection loss')), { once: true });
+          setImmediate(() => controlClient!.emit('error', new Error('controlled permit control connection loss')));
+        });
       },
       async resolve() { return resolution; },
     }],

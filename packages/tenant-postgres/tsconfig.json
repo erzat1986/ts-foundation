@@ -16,6 +16,9 @@
     },
     {
       "path": "../tenant-runtime-node"
+    },
+    {
+      "path": "../tenant-contracts"
     }
   ]
 }

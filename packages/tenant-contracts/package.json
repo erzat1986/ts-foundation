@@ -11,6 +11,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./domain": {
+      "types": "./dist/domain.d.ts",
+      "import": "./dist/domain.js"
+    },
+    "./openapi.json": {
+      "types": "./dist/openapi-json.d.ts",
+      "import": "./dist/openapi.json"
     }
   },
   "engines": {

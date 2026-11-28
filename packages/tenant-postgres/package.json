@@ -18,8 +18,9 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@ts-foundation/tenant-contracts": "0.0.0",
     "@ts-foundation/tenant-core": "0.0.0",
-    "pg": "8.23.1",
-    "@ts-foundation/tenant-runtime-node": "0.0.0"
+    "@ts-foundation/tenant-runtime-node": "0.0.0",
+    "pg": "8.23.1"
   }
 }

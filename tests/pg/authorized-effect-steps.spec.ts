@@ -88,18 +88,56 @@ test('E02: a confirmed FAILED result stops before the next provider step', async
   assert.equal(executions, 1);
 });
 
+test('release failure after a confirmed provider effect preserves success and reports cleanup failure', async () => {
+  const pool = new Pool({ ...fixture.pool.options, max: 1 });
+  let effectId = '';
+  pool.on('connect', client => {
+    client.query = new Proxy(client.query, { apply(target, self, args) {
+      if (typeof args[0] === 'string' && args[0].includes('pg_advisory_unlock_shared')) {
+        return Promise.reject(new Error('injected-effect-release-failure'));
+      }
+      return Reflect.apply(target, self, args);
+    } });
+  });
+  try {
+    const service = new PgBusinessPermitService(pool, { lockTimeoutMs: 1000, effectAdapters: [{
+      providerId: 'release-failure-provider',
+      async execute(context) { effectId = context.effectId; return { receiptReference: 'release-failure-receipt' }; },
+      async resolve() { return 'SUCCEEDED'; },
+    }] });
+    await assert.rejects(service.runAuthorizedEffectSteps({ actor, scope, providers: ['release-failure-provider'] }), error =>
+      error instanceof AuthorizedEffectStepsError
+        && error.phase === 'RELEASE'
+        && error.outcome === 'SUCCEEDED'
+        && error.completedSteps === 1
+        && error.cleanupErrors.some(cleanup => cleanup instanceof Error && cleanup.message === 'injected-effect-release-failure'));
+    assert.ok(effectId);
+    assert.equal((await pool.query('SELECT state FROM foundation.security_effect WHERE id=$1', [effectId])).rows[0]!.state, 'SUCCEEDED');
+  } finally { await pool.end(); }
+});
+
 test('E04/C06: timeout signals the adapter, holds the permit, and records an unconfirmed late result UNKNOWN', async () => {
   const barrier = new PgSecurityBarrier(fixture.pool, { lockTimeoutMs: 25 });
   let observedAbort = false;
   let settle!: () => void;
+  let markProviderStarted!: () => void;
+  let markAbortObserved!: () => void;
   const blocked = new Promise<void>(resolve => { settle = resolve; });
+  const providerStarted = new Promise<void>(resolve => { markProviderStarted = resolve; });
+  const abortObserved = new Promise<void>(resolve => { markAbortObserved = resolve; });
   const service = new PgBusinessPermitService(fixture.pool, { lockTimeoutMs: 1000, effectAdapters: [{
     providerId: 'slow-provider',
-    async execute({ signal }) { signal.addEventListener('abort', () => { observedAbort = true; }, { once: true }); await blocked; return { receiptReference: 'late-receipt' }; },
+    async execute({ signal }) {
+      markProviderStarted();
+      signal.addEventListener('abort', () => { observedAbort = true; markAbortObserved(); }, { once: true });
+      await blocked;
+      return { receiptReference: 'late-receipt' };
+    },
     async resolve() { return 'SUCCEEDED'; },
   }] });
   const running = service.runAuthorizedEffectSteps({ actor, scope, providers: ['slow-provider', 'slow-provider'], stepTimeoutMs: 10 });
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await providerStarted;
+  await Promise.race([abortObserved, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('provider deadline did not abort')), 1000))]);
   assert.equal(observedAbort, true);
   assert.equal(await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.security_effect WHERE provider_id='slow-provider' AND state='STARTED'").then(result => result.rows[0]!.n), 1);
   const ticket = await barrier.prepare(actor, { kind: 'MEMBERSHIP', targetId: tenantId, subjectId, expectedVersion: 1 }, async () => {});
@@ -117,18 +155,30 @@ test('E04: resolve timeout retains the receipt as UNKNOWN and reconcile only que
   let executions = 0;
   let resolutions = 0;
   let releaseResolve!: () => void;
+  let markResolveStarted!: () => void;
+  let markResolveAbort!: () => void;
   const pendingResolve = new Promise<void>(resolve => { releaseResolve = resolve; });
+  const resolveStarted = new Promise<void>(resolve => { markResolveStarted = resolve; });
+  const resolveAborted = new Promise<void>(resolve => { markResolveAbort = resolve; });
   const service = new PgBusinessPermitService(fixture.pool, { lockTimeoutMs: 1000, effectAdapters: [{
     providerId: 'slow-resolve-provider',
     async execute({ effectId }) { executions++; return { receiptReference: `resolve-receipt:${effectId}` }; },
     async resolve(_effectId, _receipt, signal) {
       resolutions++;
-      if (resolutions === 1) { assert.ok(signal); await pendingResolve; return 'SUCCEEDED'; }
+      if (resolutions === 1) {
+        assert.ok(signal);
+        markResolveStarted();
+        signal.addEventListener('abort', markResolveAbort, { once: true });
+        if (signal.aborted) markResolveAbort();
+        await pendingResolve;
+        return 'SUCCEEDED';
+      }
       return 'SUCCEEDED';
     },
   }] });
   const running = service.runAuthorizedEffectSteps({ actor, scope, providers: ['slow-resolve-provider'], stepTimeoutMs: 10 });
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await resolveStarted;
+  await Promise.race([resolveAborted, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('resolve deadline did not abort')), 1000))]);
   releaseResolve();
   await assert.rejects(running, error => error instanceof AuthorizedEffectStepsError && error.reason === 'DEADLINE' && error.outcome === 'UNKNOWN');
   const effectId = await fixture.pool.query<{ id: string }>("SELECT id::text AS id FROM foundation.security_effect WHERE provider_id='slow-resolve-provider'").then(result => result.rows[0]!.id);

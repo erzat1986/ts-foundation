@@ -1,0 +1,2 @@
+-- Moves cap subtree work by probing ordered closure rows and checking children by parent.
+-- Populated-table indexes are built concurrently by the following standalone migrations.

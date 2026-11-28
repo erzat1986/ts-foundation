@@ -74,6 +74,11 @@ export async function runAuthorizedEffectSteps(
           result.reason ?? effectFailure?.reason ?? (reason === 'ERROR' ? 'ERROR' : reason), effectFailure?.cause ?? callerSignal?.reason, effectFailure?.cleanupErrors);
       }
       completedSteps++;
+      if (result.cleanupFailed) {
+        const effectFailure = getAuthorizedOperationFailure(result);
+        throw new AuthorizedEffectStepsError('UNKNOWN_EFFECT', stepIndex, completedSteps, effectId, 'RELEASE', 'SUCCEEDED', 'ERROR',
+          effectFailure?.cause, effectFailure?.cleanupErrors);
+      }
       const stopReason = result.reason ?? (callerSignal?.aborted ? 'CANCELLED' : undefined);
       if (stopReason && stepIndex + 1 < providers.length) {
         throw new AuthorizedEffectStepsError('UNKNOWN_EFFECT', stepIndex + 1, completedSteps, effectId, 'BETWEEN_STEPS', 'SUCCEEDED', stopReason, callerSignal?.reason);

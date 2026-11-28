@@ -23,12 +23,16 @@ try {
     const probe = spawnSync('docker', [...compose, 'exec', '-T', 'postgres', 'psql', '-U', 'postgres', '-d', 'foundation_test', '-Atqc', 'SELECT pg_postmaster_start_time()'], { encoding: 'utf8', timeout: 1_000 });
     return probe.status === 0 ? probe.stdout.trim() : null;
   });
-  // 这些真实PG用例会显式持有共享/独占advisory锁；让同进程顶层用例串行，
-  // 避免超时/断连场景与其他用例互相持锁，造成门禁自身死锁。
-  const test = spawnSync(process.execPath, [isolationFlag, '--import', 'tsx', '--test', ...files.map(f => `tests/pg/${f}`)], {
-    stdio: 'inherit', env: { ...process.env, TS_FOUNDATION_TEST_PROJECT: project },
-  });
-  result = test.status ?? 1;
+  result = 0;
+  // spec间串行且进程隔离：避免 advisory lock 用例互相持锁，也避免所有文件
+  // 顶层setup提前创建的短期身份在前序spec运行期间过期。
+  for (const file of files) {
+    console.log(`[pg] ${file}`);
+    const test = spawnSync(process.execPath, [isolationFlag, '--import', 'tsx', '--test', `tests/pg/${file}`], {
+      stdio: 'inherit', env: { ...process.env, TS_FOUNDATION_TEST_PROJECT: project },
+    });
+    if (test.status !== 0) { result = test.status ?? 1; break; }
+  }
 } finally {
   // 只清理由本次随机project创建的一次性环境，失败也必须收口。
   const cleanup = spawnSync('docker', [...compose, 'down', '--volumes', '--remove-orphans'], { stdio: 'inherit' });

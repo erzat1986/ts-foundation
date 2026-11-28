@@ -3,11 +3,14 @@ import type { Clock, UnitOfWork } from '../ports/index.js';
 import type { Tenant } from '../model/tenant.js';
 import { TenantError } from '../model/error.js';
 import { managementEvent } from './management-event.js';
+import { snapshotVerifiedIdentity } from './verified-identity.js';
 export class BootstrapService {
   constructor(private readonly uow: UnitOfWork, private readonly nextId: () => string, private readonly clock: Clock) {}
   async bootstrapOnce(identity: VerifiedIdentity, rootName: string): Promise<Tenant> {
+    if (typeof rootName !== 'string') throw new TenantError('INVALID_INPUT');
     const name = rootName.trim();
     if (!name || name.length > 200) throw new TenantError('INVALID_INPUT');
+    identity = snapshotVerifiedIdentity(identity);
     return this.uow.transaction(async tx => {
       await tx.tenants.lockTree();
       await tx.identities.verifyIdentity(identity);

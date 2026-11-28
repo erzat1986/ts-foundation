@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { IdentityAdapter, VerifiedIdentity } from '@ts-foundation/tenant-core';
 import { TenantError } from '@ts-foundation/tenant-core';
 export class PgSessionIdentityAdapter implements IdentityAdapter {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: Pool | PoolClient) {}
   // 宿主在可信身份认证成功后使用；这些方法不直接暴露为HTTP注册/登录端点。
   async registerSubject(subjectId: string): Promise<void> {
     if (!subjectId || subjectId.length > 128) throw new TenantError('INVALID_INPUT');

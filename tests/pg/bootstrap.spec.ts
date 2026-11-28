@@ -2,8 +2,10 @@ import { Pool } from 'pg';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { BootstrapService, AdministratorService } from '../../packages/tenant-core/src/index.js';
+import { TenantError } from '../../packages/tenant-core/src/model/error.js';
 import { TenantContextFactory } from '@ts-foundation/tenant-runtime-node';
 import { PgUnitOfWork, PgSessionIdentityAdapter, PgManagementPolicy, PgMembershipService, PgIdentityAdministrationService } from '../../packages/tenant-postgres/src/index.js';
+import { PgTenantBootstrapService } from '../../packages/tenant-postgres/src/bootstrap-service.js';
 import { createPgFixture } from './fixture.js';
 const fixture = await createPgFixture();
 after(() => fixture.close());
@@ -26,6 +28,17 @@ async function identity(subjectId: string) {
 const first = await identity('first-owner');
 const second = await identity('second-candidate');
 let rootId = '';
+
+test('bootstrap rejects non-string root names with a domain input error before opening a transaction', async () => {
+  await assert.rejects(
+    bootstrap.bootstrapOnce(first.verified, null as unknown as string),
+    error => error instanceof TenantError && error.code === 'INVALID_INPUT',
+  );
+});
+
+test('PostgreSQL bootstrap facade rejects a null clock as invalid configuration', () => {
+  assert.throws(() => new PgTenantBootstrapService(fixture.pool, { clock: null as never }), /INVALID_INPUT/);
+});
 
 test('T01 concurrent bootstrap has one winner and no partial root/owner/audit', async () => {
   const results = await Promise.allSettled([bootstrap.bootstrapOnce(first.verified, 'Root'), bootstrap.bootstrapOnce(second.verified, 'OtherRoot')]);
@@ -63,9 +76,28 @@ test('T09 member identity is per tenant; ordinary membership grants no admin rig
 test('T37 cannot remove final platform owner or self-elevate from ordinary membership', async () => {
   const owner = await ownerContext();
   const ownerGrant = (await fixture.pool.query("SELECT id FROM foundation.administrator WHERE is_owner AND state='ACTIVE'")).rows[0].id;
+  const beforeOwnerRevoke = await fixture.pool.query(`SELECT
+    (SELECT count(*)::int FROM foundation.administrator) administrators,
+    (SELECT count(*)::int FROM foundation.audit) audits,
+    (SELECT count(*)::int FROM foundation.outbox) events`);
   await assert.rejects(admins.revokeAdministrator(owner, ownerGrant), /LAST_PLATFORM_OWNER/);
+  assert.deepEqual((await fixture.pool.query(`SELECT
+    (SELECT count(*)::int FROM foundation.administrator) administrators,
+    (SELECT count(*)::int FROM foundation.audit) audits,
+    (SELECT count(*)::int FROM foundation.outbox) events`)).rows, beforeOwnerRevoke.rows,
+  'rejecting removal of the final owner must leave administrator/audit/outbox unchanged');
   const ordinary = await identity('ordinary');
+  await members.addMember(owner, rootId, ordinary.verified.subjectId);
+  const beforeSelfElevation = await fixture.pool.query(`SELECT
+    (SELECT count(*)::int FROM foundation.administrator) administrators,
+    (SELECT count(*)::int FROM foundation.audit) audits,
+    (SELECT count(*)::int FROM foundation.outbox) events`);
   await assert.rejects(admins.grantAdministrator({ ...ordinary.verified, selectedTenantId: rootId }, { subjectId: ordinary.verified.subjectId, scope: { type: 'PLATFORM' }, actions: ['*'], isOwner: true }), /FORBIDDEN/);
+  assert.deepEqual((await fixture.pool.query(`SELECT
+    (SELECT count(*)::int FROM foundation.administrator) administrators,
+    (SELECT count(*)::int FROM foundation.audit) audits,
+    (SELECT count(*)::int FROM foundation.outbox) events`)).rows, beforeSelfElevation.rows,
+  'rejecting an ordinary member self-elevation must leave administrator/audit/outbox unchanged');
   assert.equal((await fixture.pool.query("SELECT count(*)::int AS n FROM foundation.administrator WHERE is_owner AND state='ACTIVE'")).rows[0].n, 1);
 });
 test('session verification rejects forged tokens, expiry and disabled subjects; tokens are not stored', async () => {

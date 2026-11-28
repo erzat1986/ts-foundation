@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: foundation
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${EXAMPLE_POSTGRES_PASSWORD:?set by test-ai-integration runner}
+      EXAMPLE_RUNTIME_PASSWORD: ${EXAMPLE_RUNTIME_PASSWORD:?set by test-ai-integration runner}
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d foundation"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - example_pg_data:/var/lib/postgresql/data
+      - ./init-runtime.sh:/docker-entrypoint-initdb.d/000-runtime.sh:ro
+      - ./init-runtime.sql:/opt/init-runtime.sql:ro
+
+volumes:
+  example_pg_data:

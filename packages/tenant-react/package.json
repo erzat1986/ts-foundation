@@ -1,0 +1,23 @@
+{
+  "name": "@ts-foundation/tenant-react",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT",
+  "files": ["dist", "LICENSE"],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./styles.css": "./dist/styles.css"
+  },
+  "engines": { "node": ">=22" },
+  "peerDependencies": {
+    "react": ">=19 <20",
+    "react-dom": ">=19 <20",
+    "react-router": ">=7 <8"
+  },
+  "dependencies": {
+    "@ts-foundation/tenant-contracts": "0.0.0"
+  }
+}

@@ -203,6 +203,10 @@ test('invalid step limits are rejected before any callback or effect registratio
     await assert.rejects(permits.runAuthorizedSteps({ ...options, actor, scope, step: async () => ({ done: true, value: undefined }) } as never), /INVALID_INPUT/);
   }
   await assert.rejects(permits.runAuthorizedSteps({ actor, scope, kind: 'WRITE', maxSteps: 1, step: null } as never), /INVALID_INPUT/);
+  for (const malformed of [null, undefined, 0, 'invalid']) {
+    await assert.rejects(permits.runAuthorizedSteps(malformed as never), /INVALID_INPUT/);
+  }
+  await assert.rejects(permits.runAuthorizedSteps({ actor, scope: null } as never), /INVALID_INPUT/);
   assert.equal((await fixture.pool.query('SELECT count(*)::int AS n FROM foundation.security_effect')).rows[0]!.n, before);
   const upperBoundary = await permits.runAuthorizedSteps({ actor, scope, kind: 'WRITE', maxSteps: 1000, stepTimeoutMs: 30_000,
     step: async () => ({ done: true, value: undefined }), });

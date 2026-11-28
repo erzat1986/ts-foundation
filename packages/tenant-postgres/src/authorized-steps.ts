@@ -52,8 +52,16 @@ export async function runAuthorizedSteps<T>(
   service: PgBusinessPermitService,
   input: AuthorizedStepsOptions<T>,
 ): Promise<AuthorizedStepsResult<T>> {
-  const actor = input.actor;
-  const scope = { ...input.scope };
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TenantError('INVALID_INPUT');
+  let actor: TenantContext;
+  let scope: BusinessScope;
+  try {
+    actor = input.actor;
+    if (!input.scope || typeof input.scope !== 'object' || Array.isArray(input.scope)) throw new Error();
+    scope = { ...input.scope };
+  } catch {
+    throw new TenantError('INVALID_INPUT');
+  }
   const { kind, maxSteps, stepTimeoutMs = 30_000, signal, step } = input;
   if ((kind !== 'READ' && kind !== 'WRITE') || !Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 1000
     || !Number.isSafeInteger(stepTimeoutMs) || stepTimeoutMs < 1 || stepTimeoutMs > 30_000
@@ -63,11 +71,13 @@ export async function runAuthorizedSteps<T>(
   let completedSteps = 0;
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex++) {
     let effectId: string | null = null;
+    let operationSignal: AbortSignal | undefined;
     let phase: AuthorizedStepFailurePhase = 'ACQUIRE';
     try {
       let stepResult!: AuthorizedStepResult<T>;
       await service.runAuthorizedOperation(actor, scope, kind, async permit => {
         effectId = permit.effectId;
+        operationSignal = permit.signal;
         phase = 'EXECUTE';
         const result = await step({ ...permit, stepIndex });
         phase = 'VALIDATE';
@@ -77,7 +87,16 @@ export async function runAuthorizedSteps<T>(
       }, { timeoutMs: stepTimeoutMs, ...(signal ? { signal } : {}) });
       completedSteps++;
       if (stepResult.done) return { status: 'COMPLETED', steps: completedSteps, value: stepResult.value };
+      // 当前 step 已持久成功后，取消只阻止下一步授权，不得把本步降为 ACQUIRE 失败。
+      if (signal?.aborted || operationSignal?.aborted) {
+        throw new AuthorizedStepsError(
+          'UNKNOWN_EFFECT', stepIndex + 1, completedSteps, effectId, 'BETWEEN_STEPS', 'SUCCEEDED',
+          signal?.aborted ? 'CANCELLED' : 'DEADLINE',
+          signal?.aborted ? signal.reason : operationSignal?.reason, [],
+        );
+      }
     } catch (error) {
+      if (error instanceof AuthorizedStepsError) throw error;
       const acquireFailure = getPermitAcquireFailure(error);
       const operationFailure = getAuthorizedOperationFailure(error);
       effectId = effectId ?? operationFailure?.effectId ?? acquireFailure?.effectId ?? null;

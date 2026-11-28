@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { createPgFixture } from './fixture.js';
 import { PgUnitOfWork, PgIdempotencyStore, PgWorkflowStore } from '../../packages/tenant-postgres/src/index.js';
 
@@ -18,6 +19,21 @@ test('T29/T31 rollback removes tenant, audit and outbox; commit stores all three
   for (const table of ['tenant', 'audit', 'outbox']) assert.equal((await pool.query(`SELECT count(*)::int AS n FROM foundation.${table}`)).rows[0].n, 0);
   await uow.transaction(async tx => { await tx.tenants.insert(base); await tx.appendAudit(audit); await tx.appendOutbox(outbox); });
   for (const table of ['tenant', 'audit', 'outbox']) assert.equal((await pool.query(`SELECT count(*)::int AS n FROM foundation.${table}`)).rows[0].n, 1);
+});
+test('strict event contract rejects unknown payload fields before commit and rolls the transaction back', async () => {
+  const suffix = randomUUID().replaceAll('-','');
+  const tenantId = `event-contract-${suffix}`;
+  const eventId = `event-${suffix}`;
+  await assert.rejects(uow.transaction(async tx => {
+    await tx.tenants.insert({ ...base,id:tenantId,name:'Event contract' });
+    await tx.appendAudit({ ...audit,eventId,aggregateId:tenantId,requestId:eventId });
+    await tx.appendOutbox({ ...outbox,eventId,aggregateId:tenantId,payload:{ tenantId,password:'must-not-persist' } });
+  }),/INVALID_INPUT/);
+  for (const table of ['tenant','audit','outbox']) {
+    const result = await pool.query(`SELECT count(*)::int AS n FROM foundation.${table} WHERE ${table === 'tenant' ? 'id' : 'event_id'}=$1`,
+      [table === 'tenant' ? tenantId : eventId]);
+    assert.equal(result.rows[0]?.n,0);
+  }
 });
 test('version conflict rolls back and released transaction cannot be used', async () => {
   let leaked: Parameters<Parameters<PgUnitOfWork['transaction']>[0]>[0] | undefined;
@@ -44,18 +60,44 @@ test('T30 same key has exactly one owner; mismatched payload cannot replay', asy
   assert.equal(replay.status, 'COMPLETE');
   if (replay.status === 'COMPLETE') assert.equal(replay.resultRef, 'result-1');
 });
+test('request idempotency port rejects changed payloads and never takes over stale claims', async () => {
+  const suffix = randomUUID().replaceAll('-', '');
+  const key = { subjectId: `subject-${suffix}`, scope: 'tenant', operation: 'create', key: `key-${suffix}` };
+  const firstHash = 'a'.repeat(64);
+  await assert.rejects(uow.transaction(async tx => {
+    const claim = await tx.idempotency!.claimIdempotency(key, firstHash);
+    assert.equal(claim.status, 'CLAIMED');
+    await tx.idempotency!.claimIdempotency(key, 'b'.repeat(64));
+  }), /IDEMPOTENCY_CONFLICT/);
+
+  const staleKey = { ...key, key: `stale-${suffix}` };
+  await pool.query(`INSERT INTO foundation.idempotency(subject_id,scope,operation,key,input_hash,state)
+    VALUES($1,$2,$3,$4,$5,'PENDING')`, [staleKey.subjectId, staleKey.scope, staleKey.operation, staleKey.key, firstHash]);
+  try {
+    const stale = await uow.transaction(tx => tx.idempotency!.claimIdempotency(staleKey, firstHash));
+    assert.deepEqual(stale, { status: 'IN_PROGRESS' });
+    const row = await pool.query<{ state: string; input_hash: string }>(
+      'SELECT state,input_hash FROM foundation.idempotency WHERE subject_id=$1 AND scope=$2 AND operation=$3 AND key=$4',
+      [staleKey.subjectId, staleKey.scope, staleKey.operation, staleKey.key]);
+    assert.deepEqual(row.rows, [{ state: 'PENDING', input_hash: firstHash }]);
+  } finally {
+    await pool.query('DELETE FROM foundation.idempotency WHERE subject_id=$1 AND scope=$2 AND operation=$3 AND key=$4',
+      [staleKey.subjectId, staleKey.scope, staleKey.operation, staleKey.key]);
+  }
+});
 test('job lease grants one owner, expiry transfers ownership and fences the old worker', async () => {
   const store = new PgWorkflowStore(pool);
-  await store.create({ id: 'job-1', tenantId: 'root', type: 'PROVISION' });
+  // Seed a schema-valid workflow because the lease test targets claiming, not creation.
+  await pool.query("INSERT INTO foundation.workflow(id,tenant_id,type,step) VALUES('job-1','root','TENANT_PURGE','CHECK_CHILDREN')");
   const claims = await Promise.all([store.claim('job-1', 'worker-a', 60_000), store.claim('job-1', 'worker-b', 60_000)]);
   const owner = claims.find(x => x !== null)!;
   assert.equal(claims.filter(x => x !== null).length, 1);
-  await store.checkpoint(owner, 'ALLOCATED');
+  await store.checkpoint(owner, 'CHECK_CHILDREN');
   await pool.query("UPDATE foundation.workflow SET lease_until=clock_timestamp()-interval '1 second' WHERE id='job-1'");
   const next = (await store.claim('job-1', 'worker-c', 60_000))!;
   assert.ok(next.attempt > owner.attempt);
-  await assert.rejects(store.checkpoint(owner, 'PUBLISHED'), /LEASE_LOST/);
-  await store.checkpoint(next, 'VERIFIED');
+  await assert.rejects(store.checkpoint(owner, 'FREEZE'), /LEASE_LOST/);
+  await store.checkpoint(next, 'TOMBSTONE');
 });
 
 test('supported PostgreSQL supplies UUID generation in pg_catalog without pgcrypto', async () => {

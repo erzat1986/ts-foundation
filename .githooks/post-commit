@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+repo_root=$(git rev-parse --show-toplevel)
+python3 "$repo_root/scripts/gitnexus-refresh.py" || printf '%s\n' 'GitNexus refresh failed; commit was created.' >&2

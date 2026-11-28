@@ -8,6 +8,4 @@ ALTER TABLE foundation.security_intent
   ADD CONSTRAINT security_intent_membership_subject
     CHECK ((kind='MEMBERSHIP') = (subject_id IS NOT NULL));
 
-CREATE INDEX security_intent_membership_pending
-  ON foundation.security_intent(target_id,subject_id)
-  WHERE kind='MEMBERSHIP' AND state NOT IN ('COMPLETE','CANCELLED');
+-- The populated-table index is created concurrently by 010z-membership-intents-index.sql.

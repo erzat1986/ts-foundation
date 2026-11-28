@@ -3,6 +3,8 @@
   "compilerOptions": {
     "composite": false,
     "declaration": false,
+    "experimentalDecorators": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": [
       "node"
     ]

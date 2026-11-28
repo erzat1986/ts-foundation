@@ -1,0 +1,24 @@
+{
+  "name": "@ts-foundation/tenant-nestjs",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT",
+  "files": ["dist", "LICENSE"],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": { "node": ">=22" },
+  "peerDependencies": {
+    "@nestjs/common": "^11.2.11",
+    "@nestjs/core": "^11.2.11",
+    "rxjs": "^7.8.2"
+  },
+  "dependencies": {
+    "@ts-foundation/tenant-contracts": "0.0.0",
+    "@ts-foundation/tenant-core": "0.0.0",
+    "@ts-foundation/tenant-runtime-node": "0.0.0"
+  }
+}

@@ -1,0 +1,4 @@
+export const TENANT_NEST_OPTIONS = Symbol('TENANT_NEST_OPTIONS');
+
+export const TENANT_NEST_ACTOR = Symbol('TENANT_NEST_ACTOR');
+export const TENANT_NEST_REQUEST_ID = Symbol('TENANT_NEST_REQUEST_ID');

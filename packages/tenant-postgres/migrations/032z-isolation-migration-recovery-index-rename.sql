@@ -1,0 +1,1 @@
+ALTER INDEX foundation.isolation_migration_recovery_v2 RENAME TO isolation_migration_recovery;

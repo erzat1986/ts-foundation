@@ -9,17 +9,29 @@ export interface TenantEligibility { assertCanSelect(identity: VerifiedIdentity,
 export class TenantContextFactory {
   private readonly identities: IdentityService;
   constructor(adapter: IdentityAdapter, private readonly eligibility: TenantEligibility) { this.identities = new IdentityService(adapter); }
-  async create(credential: unknown, selectedTenantId: string): Promise<TrustedTenantContext> {
-    if (!selectedTenantId || selectedTenantId.length > 128) throw new TenantError('INVALID_INPUT');
+  async create(credential: unknown, selectedTenantId: string | null): Promise<TrustedTenantContext> {
+    if (selectedTenantId !== null && !isCanonicalTenantId(selectedTenantId)) {
+      throw new TenantError('INVALID_INPUT');
+    }
     const identity = await this.identities.verifyIdentity(credential);
-    await this.eligibility.assertCanSelect(identity, selectedTenantId);
+    if (selectedTenantId !== null) await this.eligibility.assertCanSelect(identity, selectedTenantId);
     const context = Object.freeze({ ...identity, selectedTenantId, [contextBrand]: true as const });
     trusted.add(context);
     return context;
   }
 }
+function isCanonicalTenantId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && value.trim() === value;
+}
 export function assertTrustedContext(context: TenantContext): asserts context is TrustedTenantContext {
   if (!context || !trusted.has(context)) throw new TenantError('UNTRUSTED_CONTEXT');
+}
+/** 为异步工作创建仍可由持久层验证来源的不可变身份快照。 */
+export function snapshotTrustedTenantContext(context: TenantContext): TrustedTenantContext {
+  assertTrustedContext(context);
+  const snapshot = Object.freeze({ ...context, [contextBrand]: true as const });
+  trusted.add(snapshot);
+  return snapshot;
 }
 export function runWithTenantContext<T>(context: TrustedTenantContext, work: () => T): T {
   assertTrustedContext(context);

@@ -1,0 +1,1 @@
+ALTER INDEX foundation.isolation_migration_one_active_per_tenant_v2 RENAME TO isolation_migration_one_active_per_tenant;
